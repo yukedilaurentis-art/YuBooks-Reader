@@ -50,7 +50,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     e.preventDefault();
   });
 
-  if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  const isNativeCapacitor =
+    window.location.protocol === 'capacitor:' ||
+    Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
+
+  if ('serviceWorker' in navigator && import.meta.env.PROD && !isNativeCapacitor) {
     window.addEventListener('load', () => {
       const hadController = Boolean(navigator.serviceWorker.controller);
       let reloadedForSw = false;

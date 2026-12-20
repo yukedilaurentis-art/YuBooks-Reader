@@ -232,6 +232,9 @@ export function findBestLocalVoice(
 }
 
 export async function fetchTtsVoicesFromServer(): Promise<NeuralVoiceInfo[]> {
+  if (isCapacitorNative()) {
+    return FALLBACK_NEURAL_VOICES;
+  }
   try {
     const res = await fetch('/api/tts/voices');
     if (!res.ok) return FALLBACK_NEURAL_VOICES;

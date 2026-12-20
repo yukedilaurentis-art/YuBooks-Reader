@@ -7,6 +7,8 @@ import {
 import { UserProfile, AppSettings, Book } from '../types';
 import { ACCENT_COLORS, AVATAR_TEMPLATES } from '../mockData';
 import { useAuth } from '../contexts/AuthContext';
+import { isCapacitorNative } from '../utils/ttsUtils';
+import { sendFeedbackDirect } from '../utils/nativeApiFallback';
 
 interface SettingsProps {
   userProfile: UserProfile;
@@ -654,20 +656,24 @@ const Settings = React.memo(function Settings({
                   setFeedbackSending(true);
                   setFeedbackStatus(null);
                   try {
-                    const res = await fetch('/api/feedback', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ firstName, message }),
-                    });
-                    const raw = await res.text();
-                    let data: any = null;
-                    try {
-                      data = raw ? JSON.parse(raw) : null;
-                    } catch {
-                      data = null;
-                    }
-                    if (!res.ok) {
-                      throw new Error(data?.error || 'Falha ao enviar feedback.');
+                    if (isCapacitorNative()) {
+                      await sendFeedbackDirect(firstName, message);
+                    } else {
+                      const res = await fetch('/api/feedback', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ firstName, message }),
+                      });
+                      const raw = await res.text();
+                      let data: any = null;
+                      try {
+                        data = raw ? JSON.parse(raw) : null;
+                      } catch {
+                        data = null;
+                      }
+                      if (!res.ok) {
+                        throw new Error(data?.error || 'Falha ao enviar feedback.');
+                      }
                     }
                     setFeedbackText('');
                     setFeedbackStatus({

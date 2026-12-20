@@ -62,8 +62,8 @@ jobs:
       - name: Build web app
         run: npx vite build
 
-      - name: Install Capacitor iOS (CI only)
-        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6
+      - name: Install Capacitor iOS and native TTS (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6 @capacitor-community/text-to-speech@6
 
       - name: Create iOS project
         run: |
@@ -151,6 +151,17 @@ jobs:
             (cd ios/App && pod repo update && pod install --repo-update)
             npx cap sync ios
           }
+          echo "Verificando app local empacotado (sem server.url remoto)..."
+          test -s ios/App/App/public/index.html
+          test -f ios/App/App/capacitor.config.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          cfg = json.loads(Path("ios/App/App/capacitor.config.json").read_text(encoding="utf-8"))
+          if cfg.get("server", {}).get("url"):
+              raise SystemExit(f"Erro: server.url remoto ainda presente: {cfg['server']['url']}")
+          print("OK: app 100% empacotado localmente dentro do IPA.")
+          PY
 
       - name: Configure iOS Info.plist (name, bundle id, version, background audio, permissions)
         run: |
@@ -211,6 +222,41 @@ jobs:
             }
           }
           EOF
+
+      - name: Configure dark LaunchScreen (#07070b) for instant app launch
+        run: |
+          set -euo pipefail
+          SB="ios/App/App/Base.lproj/LaunchScreen.storyboard"
+          if [ -f "$SB" ]; then
+            cat > "$SB" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="21507" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="01J-lp-oVM">
+              <device id="retina6_12" orientation="portrait" appearance="dark"/>
+              <dependencies>
+                  <deployment identifier="iOS"/>
+                  <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="21505"/>
+                  <capability name="Safe area layout guides" minToolsVersion="9.0"/>
+                  <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+              </dependencies>
+              <scenes>
+                  <scene sceneID="EHf-IW-A2E">
+                      <objects>
+                          <viewController id="01J-lp-oVM" sceneMemberID="viewController">
+                              <view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3">
+                                  <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                                  <viewLayoutGuide key="safeArea" id="6Tk-OE-BBY"/>
+                                  <color key="backgroundColor" red="0.02745098039" green="0.02745098039" blue="0.04313725490" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+                              </view>
+                          </viewController>
+                          <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+                      </objects>
+                      <point key="canvasLocation" x="53" y="375"/>
+                  </scene>
+              </scenes>
+          </document>
+          EOF
+          fi
 
       - name: Configure native AVAudioSession for background TTS and MediaSession
         run: |
@@ -362,6 +408,8 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" ipa_stage/Payload/YuBooks.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ipa_stage/Payload/YuBooks.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" ipa_stage/Payload/YuBooks.app/Info.plist
+          test -s ipa_stage/Payload/YuBooks.app/public/index.html
+          echo "OK: public/index.html presente dentro de Payload/YuBooks.app"
 
           (cd ipa_stage && zip -qry ../YuBooks-unsigned.ipa Payload)
           test -s YuBooks-unsigned.ipa

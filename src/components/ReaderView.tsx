@@ -12,7 +12,9 @@ import {
   LOCAL_FEMALE_VOICE_URI,
   DEFAULT_BACKGROUND_VOICE_URI,
   isLocalPresetVoiceUri,
+  isCapacitorNative,
 } from '../utils/ttsUtils';
+import { translateTextDirect } from '../utils/nativeApiFallback';
 import {
   useAudioPlayerActions,
   useAudioPlayerState,
@@ -120,6 +122,11 @@ export default function ReaderView({
       let lastErrMsg = 'Erro ao traduzir';
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
+          if (isCapacitorNative()) {
+            const translatedText = await translateTextDirect(rawPageText, translateLang.label);
+            data = { translatedText, glossary: glossaryCache };
+            break;
+          }
           const res = await fetch('/api/translate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

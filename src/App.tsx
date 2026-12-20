@@ -24,6 +24,8 @@ import {
 } from './contexts/AuthContext';
 import { stripBlankPagesFromBook } from './utils/bookParser';
 import { fetchBookSynopsis } from './utils/bookSynopsis';
+import { isCapacitorNative } from './utils/ttsUtils';
+import { translateTextDirect } from './utils/nativeApiFallback';
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
@@ -882,6 +884,18 @@ function AppContent({ settings, setSettings }: AppContentProps) {
             throw new DOMException('Aborted', 'AbortError');
           }
           try {
+            if (isCapacitorNative()) {
+              const outPages = await Promise.all(
+                pagesToTranslate.map((pageText) =>
+                  pageText.trim()
+                    ? translateTextDirect(pageText, langLabel, controller.signal)
+                    : Promise.resolve(pageText)
+                )
+              );
+              return outPages.map((tr, offset) =>
+                typeof tr === 'string' && tr.trim() ? tr : pagesToTranslate[offset]
+              );
+            }
             const res = await fetch('/api/translate', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },

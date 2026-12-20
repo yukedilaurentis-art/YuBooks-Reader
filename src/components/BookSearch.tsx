@@ -1,5 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { Search, ExternalLink, BookOpen, Loader2, RotateCcw, X } from 'lucide-react';
+import { isCapacitorNative } from '../utils/ttsUtils';
+import { fetchBookSummaryDirect, searchBooksDirect } from '../utils/nativeApiFallback';
 
 interface BookSearchResult {
   id: string;
@@ -197,23 +199,38 @@ const BookSearch = React.memo(function BookSearch({ accentColor }: BookSearchPro
     summaryAbortRef.current = summaryController;
     setSummary(null);
     setSummaryLoading(true);
-    fetch(`/api/books/summary?q=${encodeURIComponent(trimmed)}`, {
-      signal: summaryController.signal,
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: BookSummary | null) => {
-        if (summaryController === summaryAbortRef.current && data?.summary) {
-          setSummary(data);
-        }
+    if (isCapacitorNative()) {
+      fetchBookSummaryDirect(trimmed)
+        .then((data: BookSummary | null) => {
+          if (summaryController === summaryAbortRef.current && data?.summary) {
+            setSummary(data);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (summaryController === summaryAbortRef.current) {
+            setSummaryLoading(false);
+          }
+        });
+    } else {
+      fetch(`/api/books/summary?q=${encodeURIComponent(trimmed)}`, {
+        signal: summaryController.signal,
       })
-      .catch(() => {
-        // Ignore abort or transient summary errors
-      })
-      .finally(() => {
-        if (summaryController === summaryAbortRef.current) {
-          setSummaryLoading(false);
-        }
-      });
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: BookSummary | null) => {
+          if (summaryController === summaryAbortRef.current && data?.summary) {
+            setSummary(data);
+          }
+        })
+        .catch(() => {
+          // Ignore abort or transient summary errors
+        })
+        .finally(() => {
+          if (summaryController === summaryAbortRef.current) {
+            setSummaryLoading(false);
+          }
+        });
+    }
 
     setLoading(true);
     setError(null);
@@ -221,14 +238,21 @@ const BookSearch = React.memo(function BookSearch({ accentColor }: BookSearchPro
     setSelectedSource('Todos');
 
     try {
-      const res = await fetch(`/api/books/search?q=${encodeURIComponent(trimmed)}`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      if (isCapacitorNative()) {
+        const directResults = await searchBooksDirect(trimmed);
+        if (controller === activeAbortRef.current) {
+          setResults(directResults);
+        }
+      } else {
+        const res = await fetch(`/api/books/search?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        setResults(Array.isArray(data?.results) ? data.results : []);
       }
-      const data = await res.json();
-      setResults(Array.isArray(data?.results) ? data.results : []);
     } catch (err: any) {
       if (err?.name === 'AbortError' && controller !== activeAbortRef.current) {
         return;

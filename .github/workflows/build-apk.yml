@@ -38,8 +38,8 @@ jobs:
       - name: Build web app
         run: npm run build
 
-      - name: Install Capacitor Android (CI only)
-        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+      - name: Install Capacitor Android and native TTS (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor-community/text-to-speech@6
 
       - name: Prepare Android project
         run: |
@@ -48,6 +48,15 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          test -s android/app/src/main/assets/public/index.html
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          cfg = json.loads(Path("android/app/src/main/assets/capacitor.config.json").read_text(encoding="utf-8"))
+          if cfg.get("server", {}).get("url"):
+              raise SystemExit(f"Erro: server.url remoto ainda presente: {cfg['server']['url']}")
+          print("OK: app 100% empacotado localmente dentro do APK.")
+          PY
 
       - name: Update Android version for seamless updates
         run: |
