@@ -9,7 +9,6 @@ import { useAudioPlayerActions } from '../contexts/AudioPlayerContext';
 import { parseBookFile } from '../utils/bookParser';
 import { fetchBookSynopsis } from '../utils/bookSynopsis';
 import { YUBOOKS_BRAND_ICON } from '../assets/logo';
-import { YUBOOKS_BRAND_ICON } from '../assets/logo';
 
 interface LibraryProps {
   books: Book[];
@@ -622,10 +621,10 @@ const Library = React.memo(function Library({
   return (
     <div
       ref={scrollContainerRef}
-      className="w-full flex-1 overflow-y-auto no-scrollbar pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+28px+env(safe-area-inset-bottom))] pt-[calc(1.25rem+env(safe-area-inset-top))] px-4 md:px-8 max-w-7xl mx-auto"
+      className="w-full flex-1 overflow-y-auto no-scrollbar pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+28px+env(safe-area-inset-bottom))] pt-3 px-4 md:px-8 max-w-7xl mx-auto"
     >
-      {/* 1. Header Brand Logo & Title - Fixed/sticky at top so it never scrolls away or flickers */}
-      <div className="sticky top-0 z-20 flex justify-between items-center mb-6 -mx-4 md:-mx-8 px-4 md:px-8 py-2.5 backdrop-blur-xl bg-gray-50/85 dark:bg-[#07070b]/85 border-b border-black/[0.04] dark:border-white/[0.04] transition-colors">
+      {/* 1. Header Brand Logo & Title */}
+      <div className="flex justify-between items-center mb-6 pt-[calc(0.75rem+env(safe-area-inset-top))]">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-9 h-9 min-w-[36px] min-h-[36px] flex items-center justify-center flex-shrink-0">
             <img

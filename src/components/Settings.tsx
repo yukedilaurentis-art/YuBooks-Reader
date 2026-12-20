@@ -241,7 +241,7 @@ const Settings = React.memo(function Settings({
         </div>
 
         <div className="flex flex-col sm:flex-row items-center gap-2 w-full sm:w-auto flex-shrink-0">
-          {!user ? (
+          {!isCapacitorNative() && (!user ? (
             <button
               type="button"
               disabled={isSigningIn}
@@ -281,7 +281,7 @@ const Settings = React.memo(function Settings({
               <LogOut className="w-3.5 h-3.5" />
               <span>Sair</span>
             </button>
-          )}
+          ))}
 
           <button
             onClick={isEditingProfile ? handleSaveProfile : () => setIsEditingProfile(true)}
