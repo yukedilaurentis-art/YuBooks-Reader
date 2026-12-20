@@ -1,12 +1,11 @@
-const CACHE_NAME = 'yubooks-offline-v2';
+const CACHE_NAME = 'yubooks-offline-v3';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/manifest.json',
   '/icon-192.png',
   '/apple-touch-icon.png',
-  '/assets/aistudio/145_Sem_Ti_tulo_20261220015838_53a6a562.png',
-  '/assets/aistudio/145_Sem_Ti_tulo_20261220020252_ebc08a40.png',
+  '/assets/aistudio/145_Sem_Ti_tulo_20261220170533_7d1c2895.png',
 ];
 
 self.addEventListener('install', (event) => {

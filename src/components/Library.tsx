@@ -627,14 +627,11 @@ const Library = React.memo(function Library({
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-9 h-9 flex items-center justify-center flex-shrink-0">
             <img
-              src="/assets/aistudio/145_Sem_Ti_tulo_20261220015838_53a6a562.png"
+              src="/assets/aistudio/145_Sem_Ti_tulo_20261220170533_7d1c2895.png"
               alt="YuBooks"
-              className="w-8 h-8 object-contain dark:hidden mix-blend-multiply"
-            />
-            <img
-              src="/assets/aistudio/145_Sem_Ti_tulo_20261220020252_ebc08a40.png"
-              alt="YuBooks"
-              className="w-8 h-8 object-contain hidden dark:block mix-blend-screen"
+              loading="eager"
+              decoding="sync"
+              className="w-9 h-9 object-contain select-none pointer-events-none drop-shadow-sm"
             />
           </div>
           <h1 className="font-display font-bold text-xl text-gray-900 dark:text-white tracking-tight leading-none whitespace-nowrap">
