@@ -11,8 +11,8 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@capacitor/splash-screen": "^9.0.2",
-    "@capacitor/status-bar": "^9.0.2",
+    "@capacitor/splash-screen": "^6.0.0",
+    "@capacitor/status-bar": "^6.0.0",
     "@google/genai": "^2.4.0",
     "@mintplex-labs/piper-tts-web": "^1.0.4",
     "@tailwindcss/vite": "^4.1.14",

@@ -893,6 +893,10 @@ export function AudioPlayerProvider({
             if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
             const errName = (err as Error)?.name || '';
             if (errName === 'AbortError') return;
+            if (isCapacitorNative()) {
+              startLocalSystemSpeech();
+              return;
+            }
             handleNeuralRetryOrAdvance(
               `play_rejected:${errName || (err as Error)?.message || 'unknown'}`,
               voiceId,
@@ -920,6 +924,10 @@ export function AudioPlayerProvider({
           })
           .catch((err) => {
             if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
+            if (isCapacitorNative()) {
+              startLocalSystemSpeech();
+              return;
+            }
             const errMsg = (err as Error)?.message || 'fetch_failed';
             handleNeuralRetryOrAdvance(`fetch_error:${errMsg}`, voiceId, true);
           });
