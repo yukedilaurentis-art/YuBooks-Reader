@@ -12,6 +12,17 @@ const PORT = 3000;
 
 app.use(express.json({ limit: "2mb" }));
 
+// Enable CORS for web, PWA, and Capacitor native apps (capacitor://, http://localhost)
+app.use((_req, res, next) => {
+  res.header("Access-Control-Allow-Origin", "*");
+  res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, Origin, X-Requested-With");
+  if (_req.method === "OPTIONS") {
+    return res.sendStatus(200);
+  }
+  next();
+});
+
 // Neural voices list for Background Web App Audio TTS
 const CURATED_NEURAL_VOICES = [
   { id: "pt-BR-AntonioNeural", name: "Antonio", lang: "pt-BR", gender: "Male" },
@@ -183,6 +194,37 @@ if (apiKey) {
 } else {
   console.warn("GEMINI_API_KEY environment variable is not defined. AI assistant features will be unavailable.");
 }
+
+// In-memory session store for native Capacitor Google Auth token exchange (5 min TTL)
+const authSessionMap = new Map<string, { idToken: string; name?: string; email?: string; expiresAt: number }>();
+
+app.post("/api/auth/complete", (req, res) => {
+  const session = typeof req.body?.session === "string" ? req.body.session.trim() : "";
+  const idToken = typeof req.body?.idToken === "string" ? req.body.idToken.trim() : "";
+  if (!session || !idToken) {
+    return res.status(400).json({ error: "Parâmetros inválidos para autenticação." });
+  }
+  authSessionMap.set(session, {
+    idToken,
+    name: typeof req.body?.name === "string" ? req.body.name : undefined,
+    email: typeof req.body?.email === "string" ? req.body.email : undefined,
+    expiresAt: Date.now() + 5 * 60 * 1000,
+  });
+  return res.json({ ok: true });
+});
+
+app.get("/api/auth/poll", (req, res) => {
+  const session = typeof req.query?.session === "string" ? req.query.session.trim() : "";
+  if (!session) {
+    return res.status(400).json({ error: "Sessão não informada." });
+  }
+  const entry = authSessionMap.get(session);
+  if (entry && entry.expiresAt > Date.now()) {
+    authSessionMap.delete(session);
+    return res.json({ ready: true, idToken: entry.idToken, name: entry.name, email: entry.email });
+  }
+  return res.json({ ready: false });
+});
 
 // API routes first
 app.get("/api/tts/voices", (_req, res) => {

@@ -442,11 +442,6 @@ export function AudioPlayerProvider({
     }
 
     if (isNeuralVoiceUri(uri)) {
-      if (isCapacitorNative()) {
-        const lower = (uri || '').toLowerCase();
-        const isFemale = /francisca|thalita|raquel|jenny|elvira/.test(lower);
-        return findBestLocalVoice(available, isFemale ? 'female' : 'male');
-      }
       return null;
     }
 
@@ -1046,10 +1041,16 @@ export function AudioPlayerProvider({
       }
     };
 
-    // 1. Native Capacitor TTS when running inside .ipa/.apk
+    // 1. Curated realistic neural background voices (Antonio, Francisca, Thalita, Duarte, Raquel, Guy, Jenny, Elvira)
+    // Used on both web and native IPA with continuous pre-fetched MP3 streaming & silent keep-alive!
+    if (isNeuralVoiceUri(activeUri)) {
+      startNeuralMp3Playback();
+      return;
+    }
+
+    // 2. Native Capacitor TTS for explicit local device voices when running inside .ipa/.apk
     const capPlugin = isCapacitorNative() ? getCapacitorTTSPlugin() : null;
     if (capPlugin) {
-      // Stop HTML5 silent WAV so it never steals or mutes iOS AVAudioSession from AVSpeechSynthesizer
       stopTtsAudioElement();
       setIsTtsConnecting(false);
       const activeDeviceVoice = resolveSystemVoiceForUri(activeUri);
@@ -1106,21 +1107,14 @@ export function AudioPlayerProvider({
       return;
     }
 
-    // 2. Explicit server/neural background voice (web only — native builds never have /api/tts)
-    if (isNeuralVoiceUri(activeUri) && !isCapacitorNative()) {
-      startNeuralMp3Playback();
-      return;
-    }
-
-    // 3. Default ('', 'local:male', 'local:female'), explicit device voices, and native fallback:
-    //    unlimited local system synthesis with MediaSession!
+    // 3. Web Speech API fallback for local voices
     startLocalSystemSpeech();
   };
 
   const handleAudioEnded = (source = 'onEnded') => {
     if (isPlayingPlaceholderRef.current) return;
     if (!shouldBePlayingRef.current) return;
-    if (!isNeuralVoiceUri(selectedVoiceUriRef.current) || isCapacitorNative()) return;
+    if (!isNeuralVoiceUri(selectedVoiceUriRef.current)) return;
 
     const book = activeBookRef.current;
     if (!book) return;
@@ -1194,7 +1188,7 @@ export function AudioPlayerProvider({
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'playing';
     }
-    if (isNeuralVoiceUri(selectedVoiceUriRef.current) && !isCapacitorNative()) {
+    if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
       startSilentAudioKeepAlive();
     }
     speakCurrentSentenceRef.current(
@@ -1303,7 +1297,7 @@ export function AudioPlayerProvider({
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'playing';
       }
-      if (isNeuralVoiceUri(selectedVoiceUriRef.current) && !isCapacitorNative()) {
+      if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
         startSilentAudioKeepAlive();
       }
       speakCurrentSentenceRef.current(targetPage, targetSentence, undefined, true);
@@ -1389,7 +1383,7 @@ export function AudioPlayerProvider({
     if (typeof window !== 'undefined') {
       localStorage.setItem(TTS_SPEED_KEY, speed.toString());
     }
-    if (isNeuralVoiceUri(selectedVoiceUriRef.current) && !isCapacitorNative()) {
+    if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
       const audio = ttsAudioRef.current;
       if (audio && !isPlayingPlaceholderRef.current) {
         audio.defaultPlaybackRate = speed;
@@ -1621,7 +1615,7 @@ export function AudioPlayerProvider({
         navigator.mediaSession.playbackState = 'playing';
       }
 
-      if (isNeuralVoiceUri(selectedVoiceUriRef.current) && !isCapacitorNative()) {
+      if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
         startSilentAudioKeepAlive();
         const audio = ttsAudioRef.current;
         if (!audio) return;
@@ -1929,7 +1923,6 @@ export function AudioPlayerProvider({
               !audio ||
               !shouldBePlayingRef.current ||
               !isNeuralVoiceUri(selectedVoiceUriRef.current) ||
-              isCapacitorNative() ||
               isSwappingSrcRef.current ||
               isFetchingCurrentChunkRef.current ||
               audio.ended
@@ -1980,8 +1973,7 @@ export function AudioPlayerProvider({
             if (
               !isPlayingPlaceholderRef.current &&
               shouldBePlayingRef.current &&
-              isNeuralVoiceUri(selectedVoiceUriRef.current) &&
-              !isCapacitorNative()
+              isNeuralVoiceUri(selectedVoiceUriRef.current)
             ) {
               const book = activeBookRef.current;
               const page = currentPageRef.current;

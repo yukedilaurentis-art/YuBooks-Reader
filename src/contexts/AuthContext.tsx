@@ -1,5 +1,12 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithCredential,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -15,6 +22,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import { AppSettings, Book, BookFormat, UserProfile } from '../types';
+import { getApiUrl, isCapacitorNative } from '../utils/ttsUtils';
 
 export interface CloudPreferencesData {
   theme: 'light' | 'dark' | 'auto';
@@ -501,18 +509,139 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const loginWithIdToken = useCallback(async (token: string) => {
+    try {
+      setIsSigningIn(true);
+      setAuthError(null);
+      const credential = GoogleAuthProvider.credential(token);
+      await signInWithCredential(auth, credential);
+    } catch (err: any) {
+      console.error('Falha ao autenticar com credencial Google:', err);
+      setAuthError('Falha ao validar login com Google.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
+      if (nextUser && pollTimerRef.current) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
     });
     return unsubscribe;
   }, []);
 
+  useEffect(() => {
+    const handlePotentialAuthUrl = (rawUrl: string) => {
+      if (!rawUrl || !rawUrl.includes('idToken=')) return;
+      try {
+        const cleanUrl = rawUrl
+          .replace(/^yubooks:\/\/auth\??/, 'https://app/?')
+          .replace(/^com\.yubooks\.reader:\/\/auth\??/, 'https://app/?');
+        const parsed = new URL(cleanUrl);
+        const token = parsed.searchParams.get('idToken');
+        if (token) {
+          loginWithIdToken(token);
+        }
+      } catch (e) {
+        console.warn('Erro ao processar URL de autenticação:', e);
+      }
+    };
+
+    if (typeof window !== 'undefined' && window.location.search.includes('idToken=')) {
+      handlePotentialAuthUrl(window.location.href);
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    const cap = typeof window !== 'undefined' ? (window as any).Capacitor : null;
+    let appUrlListener: any = null;
+    if (cap?.Plugins?.App?.addListener) {
+      try {
+        appUrlListener = cap.Plugins.App.addListener('appUrlOpen', (event: { url: string }) => {
+          if (event?.url) {
+            handlePotentialAuthUrl(event.url);
+          }
+        });
+      } catch {
+        // Plugin not loaded in current environment
+      }
+    }
+
+    return () => {
+      if (appUrlListener && typeof appUrlListener.remove === 'function') {
+        appUrlListener.remove();
+      }
+      if (pollTimerRef.current) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [loginWithIdToken]);
+
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
     setIsSigningIn(true);
+
+    // Native iOS/Android via Capacitor: Web Bridge flow with deep link and polling
+    if (isCapacitorNative()) {
+      const sessionId = 'yb_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+      const authUrl = `${getApiUrl('/native-auth.html')}?session=${encodeURIComponent(sessionId)}`;
+
+      try {
+        const opened = window.open(authUrl, '_blank');
+        if (!opened) {
+          window.location.href = authUrl;
+        }
+      } catch {
+        window.location.href = authUrl;
+      }
+
+      if (pollTimerRef.current) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+
+      const startTime = Date.now();
+      const pollEndpoint = getApiUrl(`/api/auth/poll?session=${encodeURIComponent(sessionId)}`);
+
+      pollTimerRef.current = window.setInterval(async () => {
+        // Stop after 3 minutes
+        if (Date.now() - startTime > 180000) {
+          if (pollTimerRef.current) {
+            window.clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+          }
+          setIsSigningIn(false);
+          return;
+        }
+
+        try {
+          const res = await fetch(pollEndpoint);
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.ready && data?.idToken) {
+              if (pollTimerRef.current) {
+                window.clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+              await loginWithIdToken(data.idToken);
+            }
+          }
+        } catch {
+          // Transient network poll error, keep trying
+        }
+      }, 1500);
+
+      return;
+    }
+
+    // Web / PWA browser environment
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err: any) {
@@ -527,10 +656,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsSigningIn(false);
     }
-  }, []);
+  }, [loginWithIdToken]);
 
   const signOutUser = useCallback(async () => {
     setAuthError(null);
+    if (pollTimerRef.current) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
     try {
       await signOut(auth);
     } catch {

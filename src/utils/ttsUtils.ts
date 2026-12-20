@@ -231,12 +231,19 @@ export function findBestLocalVoice(
   return bestVoice;
 }
 
-export async function fetchTtsVoicesFromServer(): Promise<NeuralVoiceInfo[]> {
-  if (isCapacitorNative()) {
-    return FALLBACK_NEURAL_VOICES;
+export const BACKEND_API_BASE_URL = 'https://ais-pre-xsmosav7u4mgt6tudpfjzl-54786197415.us-east5.run.app';
+
+export function getApiUrl(path: string): string {
+  if (typeof window !== 'undefined' && isCapacitorNative()) {
+    const cleanPath = path.startsWith('/') ? path : `/${path}`;
+    return `${BACKEND_API_BASE_URL}${cleanPath}`;
   }
+  return path;
+}
+
+export async function fetchTtsVoicesFromServer(): Promise<NeuralVoiceInfo[]> {
   try {
-    const res = await fetch('/api/tts/voices');
+    const res = await fetch(getApiUrl('/api/tts/voices'));
     if (!res.ok) return FALLBACK_NEURAL_VOICES;
     const data = await res.json();
     if (Array.isArray(data?.voices) && data.voices.length > 0) {
@@ -253,7 +260,7 @@ export async function fetchTtsAudioBlob(
   voiceId: string,
   pitch: number,
   signal?: AbortSignal,
-  timeoutMs = 12000
+  timeoutMs = 14000
 ): Promise<Blob> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -267,7 +274,7 @@ export async function fetchTtsAudioBlob(
   }
 
   try {
-    const res = await fetch('/api/tts', {
+    const res = await fetch(getApiUrl('/api/tts'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

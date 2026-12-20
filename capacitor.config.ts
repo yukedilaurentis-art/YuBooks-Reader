@@ -6,6 +6,14 @@ const config = {
     hostname: 'localhost',
     androidScheme: 'https',
     iosScheme: 'capacitor',
+    allowNavigation: [
+      'ais-pre-xsmosav7u4mgt6tudpfjzl-54786197415.us-east5.run.app',
+      '*.run.app',
+      'accounts.google.com',
+      '*.google.com',
+      '*.googleusercontent.com',
+      '*.firebaseapp.com',
+    ],
   },
   android: {
     allowMixedContent: false,
