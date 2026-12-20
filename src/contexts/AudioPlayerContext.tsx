@@ -441,6 +441,15 @@ export function AudioPlayerProvider({
       );
     }
 
+    if (isNeuralVoiceUri(uri)) {
+      if (isCapacitorNative()) {
+        const lower = (uri || '').toLowerCase();
+        const isFemale = /francisca|thalita|raquel|jenny|elvira/.test(lower);
+        return findBestLocalVoice(available, isFemale ? 'female' : 'male');
+      }
+      return null;
+    }
+
     return null;
   };
 
@@ -924,7 +933,14 @@ export function AudioPlayerProvider({
 
     const startLocalSystemSpeech = () => {
       if (typeof window === 'undefined' || !window.speechSynthesis) {
-        startNeuralMp3Playback(extractNeuralVoiceId(activeUri));
+        if (!isCapacitorNative()) {
+          startNeuralMp3Playback(extractNeuralVoiceId(activeUri));
+        } else {
+          shouldBePlayingRef.current = false;
+          setIsPlaying(false);
+          setIsTtsConnecting(false);
+          setTtsErrorMessage('Voz nativa indisponível neste aparelho.');
+        }
         return;
       }
 
@@ -1033,11 +1049,12 @@ export function AudioPlayerProvider({
     // 1. Native Capacitor TTS when running inside .ipa/.apk
     const capPlugin = isCapacitorNative() ? getCapacitorTTSPlugin() : null;
     if (capPlugin) {
+      // Stop HTML5 silent WAV so it never steals or mutes iOS AVAudioSession from AVSpeechSynthesizer
+      stopTtsAudioElement();
       setIsTtsConnecting(false);
-      startSilentAudioKeepAlive();
       const activeDeviceVoice = resolveSystemVoiceForUri(activeUri);
 
-      const runCapacitorSpeak = async () => {
+      const runCapacitorSpeak = async (allowVoiceIndex = true) => {
         try {
           if (interrupt) {
             await capPlugin.stop().catch(() => {});
@@ -1049,36 +1066,54 @@ export function AudioPlayerProvider({
           if ('mediaSession' in navigator) {
             navigator.mediaSession.playbackState = 'playing';
           }
-          const voiceIndex = activeDeviceVoice
-            ? capacitorVoiceIndexMapRef.current.get(activeDeviceVoice.voiceURI)
-            : undefined;
-          await capPlugin.speak({
+          const voiceIndex =
+            allowVoiceIndex && activeDeviceVoice
+              ? capacitorVoiceIndexMapRef.current.get(activeDeviceVoice.voiceURI)
+              : undefined;
+          const speakOptions: {
+            text: string;
+            lang: string;
+            rate: number;
+            pitch: number;
+            volume: number;
+            category: string;
+            voice?: number;
+          } = {
             text: processedSentence,
             lang: activeDeviceVoice?.lang || 'pt-BR',
-            rate,
-            pitch,
-            volume,
+            rate: Math.min(2.0, Math.max(0.5, rate)),
+            pitch: Math.min(2.0, Math.max(0.5, pitch)),
+            volume: Math.min(1.0, Math.max(0.0, volume)),
             category: 'playback',
-            voice: voiceIndex,
-          });
+          };
+          if (typeof voiceIndex === 'number' && Number.isInteger(voiceIndex) && voiceIndex >= 0) {
+            speakOptions.voice = voiceIndex;
+          }
+          await capPlugin.speak(speakOptions);
           advanceToNextChunk();
         } catch (err) {
           if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-          console.warn('[Capacitor TTS] speak error:', err);
+          if (allowVoiceIndex) {
+            console.warn('[Capacitor TTS] retrying without explicit voice index:', err);
+            runCapacitorSpeak(false);
+            return;
+          }
+          console.warn('[Capacitor TTS] falling back to Web Speech:', err);
+          startLocalSystemSpeech();
         }
       };
-      runCapacitorSpeak();
+      runCapacitorSpeak(true);
       return;
     }
 
-    // 2. Explicit server/neural background voice (only when user picked a neural:* voice)
-    if (isNeuralVoiceUri(activeUri)) {
+    // 2. Explicit server/neural background voice (web only — native builds never have /api/tts)
+    if (isNeuralVoiceUri(activeUri) && !isCapacitorNative()) {
       startNeuralMp3Playback();
       return;
     }
 
-    // 3. Default ('', 'local:male', 'local:female') and explicit device voices:
-    //    unlimited local system synthesis with silent WAV keep-alive + MediaSession!
+    // 3. Default ('', 'local:male', 'local:female'), explicit device voices, and native fallback:
+    //    unlimited local system synthesis with MediaSession!
     startLocalSystemSpeech();
   };
 
@@ -1159,7 +1194,7 @@ export function AudioPlayerProvider({
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'playing';
     }
-    if (isNeuralVoiceUri(selectedVoiceUriRef.current) || isCapacitorNative()) {
+    if (isNeuralVoiceUri(selectedVoiceUriRef.current) && !isCapacitorNative()) {
       startSilentAudioKeepAlive();
     }
     speakCurrentSentenceRef.current(
@@ -1268,7 +1303,7 @@ export function AudioPlayerProvider({
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'playing';
       }
-      if (isNeuralVoiceUri(selectedVoiceUriRef.current) || isCapacitorNative()) {
+      if (isNeuralVoiceUri(selectedVoiceUriRef.current) && !isCapacitorNative()) {
         startSilentAudioKeepAlive();
       }
       speakCurrentSentenceRef.current(targetPage, targetSentence, undefined, true);
@@ -1586,7 +1621,7 @@ export function AudioPlayerProvider({
         navigator.mediaSession.playbackState = 'playing';
       }
 
-      if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
+      if (isNeuralVoiceUri(selectedVoiceUriRef.current) && !isCapacitorNative()) {
         startSilentAudioKeepAlive();
         const audio = ttsAudioRef.current;
         if (!audio) return;
