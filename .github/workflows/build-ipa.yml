@@ -62,8 +62,8 @@ jobs:
       - name: Build web app
         run: npx vite build
 
-      - name: Install Capacitor iOS and native TTS (CI only)
-        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6 @capacitor-community/text-to-speech@6
+      - name: Install Capacitor iOS, native plugins and TTS (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6 @capacitor/status-bar@6 @capacitor/splash-screen@6 @capacitor-community/text-to-speech@6
 
       - name: Create iOS project
         run: |

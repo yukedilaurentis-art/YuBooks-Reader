@@ -15,15 +15,29 @@ const config = {
       '*.firebaseapp.com',
     ],
   },
+  plugins: {
+    SplashScreen: {
+      launchShowDuration: 1500,
+      launchAutoHide: true,
+      backgroundColor: '#07070b',
+      showSpinner: false,
+      splashFullScreen: true,
+      splashImmersive: true,
+    },
+    StatusBar: {
+      style: 'DARK',
+      backgroundColor: '#07070b',
+    },
+  },
   android: {
     allowMixedContent: false,
     captureInput: true,
     webContentsDebuggingEnabled: false,
   },
   ios: {
-    contentInset: 'never',
+    contentInset: 'automatic',
     allowsLinkPreview: false,
-    scrollEnabled: false,
+    scrollEnabled: true,
     preferredContentMode: 'mobile',
     backgroundColor: '#07070b',
     webContentsDebuggingEnabled: false,

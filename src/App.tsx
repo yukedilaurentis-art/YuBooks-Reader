@@ -64,6 +64,19 @@ function AppContent({ settings, setSettings }: AppContentProps) {
   const [showMiniPlayer, setShowMiniPlayer] = useState(false);
 
   useEffect(() => {
+    if (isCapacitorNative()) {
+      import('@capacitor/status-bar').then(({ StatusBar, Style }) => {
+        StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+        StatusBar.setBackgroundColor({ color: '#07070b' }).catch(() => {});
+      }).catch(() => {});
+
+      import('@capacitor/splash-screen').then(({ SplashScreen }) => {
+        SplashScreen.hide().catch(() => {});
+      }).catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
     const handleFocusIn = (e: FocusEvent) => {
       const target = e.target as HTMLElement;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
