@@ -1,0 +1,407 @@
+name: Build YuBooks iOS IPA
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      COCOAPODS_DISABLE_STATS: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Show iOS build environment
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          node -v
+          npm -v
+          if ! command -v pod >/dev/null 2>&1 || ! pod --version >/dev/null 2>&1; then
+            echo "Instalando CocoaPods via Homebrew..."
+            brew install cocoapods
+          fi
+          pod --version
+
+      - name: Install project dependencies
+        run: |
+          set -euo pipefail
+          # Remove Linux-generated lockfile on CI runner so npm installs darwin-arm64 optional deps
+          # (workaround for https://github.com/npm/cli/issues/4828 - missing @rollup/rollup-darwin-arm64)
+          rm -rf node_modules package-lock.json
+          npm install --legacy-peer-deps --include=optional
+          if ! node -e "require('rollup')" >/dev/null 2>&1; then
+            ROLLUP_VER=$(node -p "require('./node_modules/rollup/package.json').version")
+            ARCH=$(uname -m)
+            if [ "$ARCH" = "arm64" ]; then
+              npm install --no-save --legacy-peer-deps "@rollup/rollup-darwin-arm64@${ROLLUP_VER}"
+            else
+              npm install --no-save --legacy-peer-deps "@rollup/rollup-darwin-x64@${ROLLUP_VER}"
+            fi
+          fi
+
+      - name: Build web app
+        run: npx vite build
+
+      - name: Install Capacitor iOS (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6
+
+      - name: Create iOS project
+        run: |
+          set -euo pipefail
+          if [ ! -d "ios" ]; then
+            npx cap add ios
+          fi
+
+      - name: Patch Podfile for Xcode 16/26 compatibility and unsigned builds
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          podfile = Path("ios/App/Podfile")
+          if not podfile.exists():
+              print("Aviso: Podfile nao encontrado; pulando patch.")
+              raise SystemExit(0)
+
+          text = podfile.read_text(encoding="utf-8")
+
+          # Bump platform minimum to iOS 15.0 so Xcode 16/26 never rejects old targets
+          if re.search(r"platform\s+:ios\s*,\s*'[^']+'", text):
+              text = re.sub(
+                  r"platform\s+:ios\s*,\s*'[^']+'",
+                  "platform :ios, '15.0'",
+                  text,
+                  count=1,
+              )
+          else:
+              text = "platform :ios, '15.0'\n" + text
+
+          snippet = """
+            installer.pods_project.targets.each do |target|
+              target.build_configurations.each do |config|
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+                config.build_settings['CODE_SIGN_IDENTITY'] = ''
+                config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+              end
+            end
+            installer.generated_projects.each do |project|
+              project.build_configurations.each do |config|
+                config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+                config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+                config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+                config.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+              end
+            end
+          """
+
+          if "YuBooks CI unsigned patch" not in text:
+              marker = "post_install do |installer|"
+              idx = text.find(marker)
+              if idx != -1:
+                  end_idx = text.find("\nend", idx)
+                  if end_idx != -1:
+                      text = (
+                          text[:end_idx]
+                          + "\n  # YuBooks CI unsigned patch"
+                          + snippet
+                          + text[end_idx:]
+                      )
+                  else:
+                      text += "\n  # YuBooks CI unsigned patch" + snippet + "\nend\n"
+              else:
+                  text += (
+                      "\npost_install do |installer|\n"
+                      "  # YuBooks CI unsigned patch"
+                      + snippet
+                      + "\nend\n"
+                  )
+
+          podfile.write_text(text, encoding="utf-8")
+          print("Podfile atualizado com sucesso.")
+          PY
+
+      - name: Sync Capacitor iOS and install Pods
+        run: |
+          set -euo pipefail
+          npx cap sync ios || {
+            echo "Sincronizacao inicial falhou, atualizando CocoaPods..."
+            (cd ios/App && pod repo update && pod install --repo-update)
+            npx cap sync ios
+          }
+
+      - name: Configure iOS Info.plist (name, bundle id, version, background audio, permissions)
+        run: |
+          set -euo pipefail
+          PLIST="ios/App/App/Info.plist"
+          test -f "$PLIST"
+
+          set_plist_key() {
+            local key="$1"
+            local type="$2"
+            local val="$3"
+            /usr/libexec/PlistBuddy -c "Delete :${key}" "$PLIST" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :${key} ${type} ${val}" "$PLIST"
+          }
+
+          set_plist_key "CFBundleDisplayName" "string" "YuBooks"
+          set_plist_key "CFBundleName" "string" "YuBooks"
+          set_plist_key "CFBundleIdentifier" "string" "com.yubooks.reader"
+          set_plist_key "CFBundleShortVersionString" "string" "1.0.${GITHUB_RUN_NUMBER}"
+          set_plist_key "CFBundleVersion" "string" "${GITHUB_RUN_NUMBER}"
+          set_plist_key "UIViewControllerBasedStatusBarAppearance" "bool" "true"
+          set_plist_key "ITSAppUsesNonExemptEncryption" "bool" "false"
+
+          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
+
+          /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string Permite escolher uma foto da galeria para o seu perfil no YuBooks." "$PLIST"
+
+          /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string Permite tirar uma foto para o seu perfil no YuBooks." "$PLIST"
+
+          plutil -lint "$PLIST"
+
+      - name: Configure iOS AppIcon from public/icon.png
+        run: |
+          set -euo pipefail
+          test -f public/icon.png
+          ICON_DIR="ios/App/App/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICON_DIR"
+          rm -f "$ICON_DIR"/*.png
+          sips -z 1024 1024 public/icon.png --out "$ICON_DIR/AppIcon-512@2x.png"
+          test -s "$ICON_DIR/AppIcon-512@2x.png"
+          cat > "$ICON_DIR/Contents.json" <<'EOF'
+          {
+            "images" : [
+              {
+                "filename" : "AppIcon-512@2x.png",
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+
+      - name: Configure native AVAudioSession for background TTS and MediaSession
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          app_delegate = Path("ios/App/App/AppDelegate.swift")
+          if not app_delegate.exists():
+              raise SystemExit("Erro: AppDelegate.swift nao encontrado.")
+
+          text = app_delegate.read_text(encoding="utf-8")
+
+          if "import AVFoundation" not in text:
+              text = text.replace("import UIKit", "import UIKit\nimport AVFoundation", 1)
+
+          audio_helper = """
+              private func configureBackgroundAudioSession() {
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+                      try session.setActive(true)
+                  } catch {
+                      print("AVAudioSession error: \\(error)")
+                  }
+              }
+          """
+
+          if "configureBackgroundAudioSession" not in text:
+              launch_pat = r'(func application\(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: \[UIApplication\.LaunchOptionsKey: Any\]\?\) -> Bool \{)'
+              if re.search(launch_pat, text):
+                  text = re.sub(
+                      launch_pat,
+                      r'\1\n        configureBackgroundAudioSession()',
+                      text,
+                      count=1,
+                  )
+
+              active_pat = r'(func applicationDidBecomeActive\(_ application: UIApplication\) \{)'
+              if re.search(active_pat, text):
+                  text = re.sub(
+                      active_pat,
+                      r'\1\n        configureBackgroundAudioSession()',
+                      text,
+                      count=1,
+                  )
+
+              last_brace = text.rfind("}")
+              if last_brace == -1:
+                  raise SystemExit("Erro: estrutura invalida em AppDelegate.swift.")
+              text = text[:last_brace] + audio_helper + "\n}\n"
+
+          app_delegate.write_text(text, encoding="utf-8")
+          PY
+          xcrun swiftc -parse ios/App/App/AppDelegate.swift
+
+      - name: Configure App target settings (YuBooks, bundle id, deployment target)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          pbx = Path("ios/App/App.xcodeproj/project.pbxproj")
+          if not pbx.exists():
+              raise SystemExit("Erro: project.pbxproj nao encontrado.")
+
+          text = pbx.read_text(encoding="utf-8")
+
+          # Update bundle identifier strictly in App.xcodeproj (Pods stay isolated)
+          text = re.sub(
+              r'PRODUCT_BUNDLE_IDENTIFIER = [^;]+;',
+              'PRODUCT_BUNDLE_IDENTIFIER = com.yubooks.reader;',
+              text,
+          )
+
+          # Set product name strictly in App.xcodeproj so CocoaPods targets are untouched
+          text = re.sub(
+              r'PRODUCT_NAME = "?(\$\(TARGET_NAME\)|App)"?;',
+              'PRODUCT_NAME = YuBooks;',
+              text,
+          )
+
+          # Align deployment target with Xcode 16/26 and Podfile
+          text = re.sub(
+              r'IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;',
+              'IPHONEOS_DEPLOYMENT_TARGET = 15.0;',
+              text,
+          )
+
+          # Prevent Xcode user script sandboxing from breaking CocoaPods embed scripts
+          if 'ENABLE_USER_SCRIPT_SANDBOXING' in text:
+              text = re.sub(
+                  r'ENABLE_USER_SCRIPT_SANDBOXING = YES;',
+                  'ENABLE_USER_SCRIPT_SANDBOXING = NO;',
+                  text,
+              )
+
+          pbx.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Build unsigned iOS app (CODE_SIGNING_ALLOWED=NO)
+        run: |
+          set -euo pipefail
+          if [ -d "ios/App/App.xcworkspace" ]; then
+            TARGET_ARGS=(-workspace ios/App/App.xcworkspace)
+          else
+            TARGET_ARGS=(-project ios/App/App.xcodeproj)
+          fi
+
+          xcodebuild \
+            "${TARGET_ARGS[@]}" \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            clean build
+
+      - name: Package and verify Payload/YuBooks.app into YuBooks-unsigned.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/YuBooks.app"
+          if [ ! -d "$APP_PATH" ]; then
+            APP_PATH=$(find ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1 || true)
+          fi
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "Erro: arquivo .app nao encontrado em ios/build/Build/Products/Release-iphoneos"
+            ls -la ios/build/Build/Products/Release-iphoneos || true
+            exit 1
+          fi
+
+          rm -rf ipa_stage YuBooks-unsigned.ipa
+          mkdir -p ipa_stage/Payload
+          ditto "$APP_PATH" ipa_stage/Payload/YuBooks.app
+
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" ipa_stage/Payload/YuBooks.app/Info.plist)
+          echo "Executavel declarado: $EXEC_NAME"
+          test -x "ipa_stage/Payload/YuBooks.app/${EXEC_NAME}"
+
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" ipa_stage/Payload/YuBooks.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ipa_stage/Payload/YuBooks.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" ipa_stage/Payload/YuBooks.app/Info.plist
+
+          (cd ipa_stage && zip -qry ../YuBooks-unsigned.ipa Payload)
+          test -s YuBooks-unsigned.ipa
+          ls -lh YuBooks-unsigned.ipa
+          unzip -l YuBooks-unsigned.ipa | head -n 25
+
+      - name: Upload YuBooks-unsigned.ipa artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: YuBooks-iOS-Unsigned-IPA
+          path: YuBooks-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Update GitHub Release (ios-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="ios-latest"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES="Unsigned IPA iOS atualizado automaticamente via GitHub Actions. Commit: ${SHORT_SHA} | Build #${GITHUB_RUN_NUMBER} | Bundle: com.yubooks.reader"
+
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release upload "$TAG" YuBooks-unsigned.ipa --clobber && \
+                 gh release edit "$TAG" \
+                   --title "YuBooks iOS IPA (Atualizado #${GITHUB_RUN_NUMBER})" \
+                   --notes "$NOTES"; then
+                exit 0
+              fi
+            else
+              if gh release create "$TAG" YuBooks-unsigned.ipa \
+                   --target "$GITHUB_SHA" \
+                   --title "YuBooks iOS IPA (Atualizado #${GITHUB_RUN_NUMBER})" \
+                   --notes "$NOTES" \
+                   --latest=false; then
+                exit 0
+              fi
+            fi
+            echo "Tentativa $attempt falhou, tentando novamente em 5s..."
+            sleep 5
+          done
+          exit 1

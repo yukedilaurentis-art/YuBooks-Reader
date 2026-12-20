@@ -1,0 +1,122 @@
+name: Build YuBooks Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        run: npm run build
+
+      - name: Install Capacitor Android (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+      - name: Prepare Android project
+        run: |
+          set -euo pipefail
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Update Android version for seamless updates
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          gradle = Path("android/app/build.gradle")
+          if gradle.exists():
+              run_num = os.environ.get("GITHUB_RUN_NUMBER", "1")
+              text = gradle.read_text(encoding="utf-8")
+              text = re.sub(r'versionCode\s+\d+', f'versionCode {run_num}', text)
+              text = re.sub(r'versionName\s+"[^"]+"', f'versionName "1.0.{run_num}"', text)
+              gradle.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK output
+        run: |
+          set -euo pipefail
+          APK_SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "Erro: APK nao encontrado em $APK_SRC"
+            exit 1
+          fi
+          cp "$APK_SRC" YuBooks-Reader.apk
+          ls -lh YuBooks-Reader.apk
+
+      - name: Upload YuBooks APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: YuBooks-Android-APK
+          path: YuBooks-Reader.apk
+          if-no-files-found: error
+
+      - name: Update GitHub Release (android-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="android-latest"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES="APK Android atualizado automaticamente via GitHub Actions. Commit: ${SHORT_SHA} | Build #${GITHUB_RUN_NUMBER} | Bundle: com.yubooks.reader"
+
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release upload "$TAG" YuBooks-Reader.apk --clobber && \
+                 gh release edit "$TAG" \
+                   --title "YuBooks Android APK (Atualizado #${GITHUB_RUN_NUMBER})" \
+                   --notes "$NOTES"; then
+                exit 0
+              fi
+            else
+              if gh release create "$TAG" YuBooks-Reader.apk \
+                   --target "$GITHUB_SHA" \
+                   --title "YuBooks Android APK (Atualizado #${GITHUB_RUN_NUMBER})" \
+                   --notes "$NOTES" \
+                   --latest=false; then
+                exit 0
+              fi
+            fi
+            echo "Tentativa $attempt falhou, tentando novamente em 5s..."
+            sleep 5
+          done
+          exit 1
