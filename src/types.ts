@@ -12,6 +12,7 @@ export interface Annotation {
 
 export interface Book {
   id: string;
+  sourceId?: string;
   title: string;
   author: string;
   format: BookFormat;
@@ -56,7 +57,7 @@ export interface ChatSession {
 }
 
 export interface AppSettings {
-  theme: 'light' | 'dark' | 'auto';
+  theme: 'light' | 'dark' | 'auto' | 'oled';
   accentColor: string; // e.g. '#3b82f6' (Liquid Blue), '#a855f7' (Amethyst), etc.
   glassIntensity: number; // 0 (low blur) to 100 (high blur)
   animationsEnabled: boolean;

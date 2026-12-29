@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Languages,
   Download,
@@ -9,6 +9,8 @@ import {
   Loader2,
   X,
   FolderOpen,
+  Library as LibraryIcon,
+  ChevronRight,
 } from 'lucide-react';
 import { Book, TranslatedBook, TRANSLATION_LANGUAGES } from '../types';
 import { parseBookFile } from '../utils/bookParser';
@@ -58,6 +60,19 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
   const [isParsingFile, setIsParsingFile] = useState(false);
   const [parseStatus, setParseStatus] = useState('');
   const [parseError, setParseError] = useState<string | null>(null);
+  const [sourcePickerMode, setSourcePickerMode] = useState<'closed' | 'options' | 'library'>('closed');
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const handleScrollTop = (event: Event) => {
+      const customEvent = event as CustomEvent<{ tab?: string }>;
+      if (customEvent.detail?.tab === 'translated') {
+        scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    };
+    window.addEventListener('yubooks:scroll-top', handleScrollTop);
+    return () => window.removeEventListener('yubooks:scroll-top', handleScrollTop);
+  }, []);
   const [exportMenuBookId, setExportMenuBookId] = useState<string | null>(null);
   const [exportingBookId, setExportingBookId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -75,9 +90,21 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
     }
   };
 
+  const handleOpenSourceOptions = () => {
+    setParseError(null);
+    setSourcePickerMode('options');
+  };
+
   const handleOpenFilePicker = () => {
     setParseError(null);
+    setSourcePickerMode('closed');
     fileInputRef.current?.click();
+  };
+
+  const handleSelectLibraryBook = (book: Book) => {
+    setParseError(null);
+    setSourcePickerMode('closed');
+    setPendingBook(book);
   };
 
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -108,7 +135,10 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
   };
 
   return (
-    <div className="w-full flex-1 overflow-y-auto no-scrollbar px-4 md:px-8 pt-[calc(1.25rem+env(safe-area-inset-top))] max-w-5xl mx-auto pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+28px+env(safe-area-inset-bottom))]">
+    <div
+      ref={scrollContainerRef}
+      className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar px-4 md:px-8 pt-[calc(0.9rem+env(safe-area-inset-top))] max-w-5xl mx-auto pb-[calc(var(--nav-height,52px)+var(--miniplayer-offset,0px)+32px+env(safe-area-inset-bottom))]"
+    >
       {/* Hidden File Input */}
       <input
         ref={fileInputRef}
@@ -131,12 +161,12 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
         </h2>
       </div>
 
-      {/* File Selector (always clean and direct) */}
+      {/* Book Selector */}
       {!pendingBook && translatedBooks.length > 0 && (
         <button
           type="button"
           disabled={isParsingFile}
-          onClick={handleOpenFilePicker}
+          onClick={handleOpenSourceOptions}
           className="w-full mb-5 flex items-center justify-center gap-2 py-3 px-4 rounded-2xl text-xs font-semibold text-white active:scale-[0.99] transition shadow-md disabled:opacity-60"
           style={{ backgroundColor: accentColor }}
         >
@@ -147,8 +177,8 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
             </>
           ) : (
             <>
-              <FolderOpen className="w-4 h-4 flex-shrink-0" />
-              <span>Selecionar arquivo</span>
+              <BookPlus className="w-4 h-4 flex-shrink-0" />
+              <span>Selecionar livro</span>
             </>
           )}
         </button>
@@ -290,12 +320,12 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
           <p className="text-sm font-medium text-gray-500 dark:text-gray-400">Nenhum livro traduzido</p>
           <button
             type="button"
-            onClick={handleOpenFilePicker}
+            onClick={handleOpenSourceOptions}
             className="px-4 py-2.5 rounded-full text-xs font-semibold text-white flex items-center gap-2 active:scale-95 transition shadow-md"
             style={{ backgroundColor: accentColor }}
           >
-            <FolderOpen className="w-4 h-4" />
-            <span>Selecionar arquivo</span>
+            <BookPlus className="w-4 h-4" />
+            <span>Selecionar livro</span>
           </button>
         </div>
       ) : (
@@ -445,6 +475,149 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Book Source Selection Modal (Library vs Device Files) */}
+      {sourcePickerMode !== 'closed' && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-4"
+          onClick={() => setSourcePickerMode('closed')}
+        >
+          <div
+            className="w-full max-w-md liquid-glass-premium rounded-3xl border border-black/10 dark:border-white/15 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <h3 className="font-display font-bold text-base text-gray-900 dark:text-white">
+                {sourcePickerMode === 'library' ? 'Livros da biblioteca' : 'Selecionar livro'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSourcePickerMode('closed')}
+                aria-label="Fechar"
+                className="w-9 h-9 rounded-full bg-black/[0.05] dark:bg-white/10 text-gray-500 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white flex items-center justify-center transition"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {sourcePickerMode === 'options' ? (
+              <div className="flex flex-col gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setSourcePickerMode('library')}
+                  className="w-full min-h-[56px] px-4 py-3 rounded-2xl bg-black/[0.04] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/12 border border-black/[0.08] dark:border-white/10 flex items-center justify-between gap-3 text-left transition active:scale-[0.99]"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
+                      style={{ backgroundColor: `${accentColor}20`, color: accentColor }}
+                    >
+                      <LibraryIcon className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-gray-900 dark:text-white truncate">
+                        Selecionar da biblioteca
+                      </p>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 truncate">
+                        {libraryBooks.length === 0
+                          ? 'Nenhum livro salvo'
+                          : `${libraryBooks.length} ${libraryBooks.length === 1 ? 'livro disponível' : 'livros disponíveis'}`}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-gray-400 flex-shrink-0" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleOpenFilePicker}
+                  className="w-full min-h-[56px] px-4 py-3 rounded-2xl bg-black/[0.04] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/12 border border-black/[0.08] dark:border-white/10 flex items-center justify-between gap-3 text-left transition active:scale-[0.99]"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
+                      style={{ backgroundColor: `${accentColor}20`, color: accentColor }}
+                    >
+                      <FolderOpen className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-gray-900 dark:text-white truncate">
+                        Selecionar dos arquivos do dispositivo
+                      </p>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 truncate">
+                        PDF, EPUB, MOBI, TXT ou DOCX
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-gray-400 flex-shrink-0" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {libraryBooks.length === 0 ? (
+                  <div className="py-8 text-center">
+                    <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
+                      Sua biblioteca ainda não possui livros salvos.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleOpenFilePicker}
+                      className="px-4 py-2.5 rounded-xl text-xs font-semibold text-white inline-flex items-center gap-2 transition"
+                      style={{ backgroundColor: accentColor }}
+                    >
+                      <FolderOpen className="w-4 h-4" />
+                      <span>Selecionar dos arquivos do dispositivo</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="max-h-72 overflow-y-auto native-scroll no-scrollbar flex flex-col gap-2 pr-0.5">
+                    {libraryBooks.map((book) => (
+                      <button
+                        key={book.id}
+                        type="button"
+                        onClick={() => handleSelectLibraryBook(book)}
+                        className="w-full p-2.5 rounded-2xl bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/12 border border-black/[0.06] dark:border-white/10 flex items-center gap-3 text-left transition active:scale-[0.99]"
+                      >
+                        <div className="relative w-10 h-14 rounded-xl overflow-hidden flex-shrink-0 flex items-center justify-center bg-black/[0.04] dark:bg-white/5">
+                          {book.coverImage ? (
+                            <img
+                              src={book.coverImage}
+                              alt={book.title}
+                              className="w-full h-full object-cover"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            <>
+                              <div className={`absolute inset-0 bg-gradient-to-br ${book.coverColor} opacity-90`} />
+                              <span className="relative z-10 text-base">{book.coverEmoji}</span>
+                            </>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-semibold text-gray-900 dark:text-white truncate">
+                            {book.title}
+                          </p>
+                          <p className="text-xs text-gray-500 dark:text-gray-400 truncate">
+                            {book.author || 'Autor Desconhecido'} · {book.format} · {book.totalPages} pág.
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setSourcePickerMode('options')}
+                  className="mt-2 w-full py-2.5 rounded-xl bg-black/[0.05] dark:bg-white/10 text-xs font-medium text-gray-700 dark:text-gray-200 hover:bg-black/10 dark:hover:bg-white/15 transition"
+                >
+                  Voltar
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

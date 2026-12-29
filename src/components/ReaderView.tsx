@@ -2,19 +2,15 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   ChevronLeft, ChevronRight, Moon, Play, Pause,
   Bookmark, Highlighter, List, Search,
-  Timer, Check, MoreVertical, X, Copy, Underline, Languages, Loader2
+  Timer, Check, MoreVertical, X, Copy, Underline,
+  AlignLeft, AlignCenter, AlignJustify, Trash2, BookOpen
 } from 'lucide-react';
-import { Book, Annotation, AppSettings, CharacterGlossaryEntry, TRANSLATION_LANGUAGES } from '../types';
+import { Book, Annotation, AppSettings } from '../types';
 import {
   splitTextIntoChunks,
   saveTtsPosition,
-  LOCAL_MALE_VOICE_URI,
-  LOCAL_FEMALE_VOICE_URI,
-  DEFAULT_BACKGROUND_VOICE_URI,
-  isLocalPresetVoiceUri,
-  isCapacitorNative,
+  normalizeToEdgeVoiceUri,
 } from '../utils/ttsUtils';
-import { translateTextDirect } from '../utils/nativeApiFallback';
 import {
   useAudioPlayerActions,
   useAudioPlayerState,
@@ -28,9 +24,6 @@ interface ReaderViewProps {
   onDeleteBook?: (bookId: string) => void;
   accentColor: string;
   settings?: AppSettings;
-  onStartTranslateBook?: (book: Book, langCode: string, langLabel: string) => void;
-  isTranslatingThisBook?: boolean;
-  translationProgressLabel?: string;
 }
 
 export default function ReaderView({
@@ -40,9 +33,6 @@ export default function ReaderView({
   onRenameBook,
   onDeleteBook,
   accentColor,
-  onStartTranslateBook,
-  isTranslatingThisBook = false,
-  translationProgressLabel,
 }: ReaderViewProps) {
   const audioState = useAudioPlayerState();
   const audioActions = useAudioPlayerActions();
@@ -57,20 +47,68 @@ export default function ReaderView({
   const speechSpeed = audioState.speechSpeed;
   const speechPitch = audioState.speechPitch;
   const selectedVoiceUri = audioState.selectedVoiceUri;
-  const voices = audioState.voices;
   const neuralVoices = audioState.neuralVoices;
-  const resolvedMaleVoice = audioState.resolvedMaleVoice;
-  const resolvedFemaleVoice = audioState.resolvedFemaleVoice;
 
   // Navigation & Screen HUD
   const [currentPage, setCurrentPage] = useState(() =>
     isThisBookActiveAudio ? audioState.currentPage : book.currentPage
   );
   const [showHUD, setShowHUD] = useState(true);
-  const [textAlignment] = useState<'left' | 'center' | 'justify'>('justify');
-  const [fontSize] = useState(16);
-  const [lineHeight] = useState(1.6);
-  const [marginSize] = useState<number>(16);
+
+  type ReaderFontFamily = 'sans' | 'serif' | 'mono';
+  type ReaderThemeId = 'black' | 'dark' | 'sepia' | 'light';
+  type ReaderPrefs = {
+    fontSize: number;
+    fontFamily: ReaderFontFamily;
+    lineHeight: number;
+    marginSize: number;
+    textAlignment: 'left' | 'center' | 'justify';
+    readerTheme: ReaderThemeId;
+    scaleFactor: number;
+  };
+  const DEFAULT_READER_PREFS: ReaderPrefs = {
+    fontSize: 16,
+    fontFamily: 'sans',
+    lineHeight: 1.6,
+    marginSize: 18,
+    textAlignment: 'justify',
+    readerTheme: 'black',
+    scaleFactor: 1.0,
+  };
+  const [readerPrefs, setReaderPrefs] = useState<ReaderPrefs>(() => {
+    try {
+      const saved = localStorage.getItem('yubooks_reader_prefs_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          fontSize: typeof parsed.fontSize === 'number' ? Math.max(13, Math.min(26, parsed.fontSize)) : DEFAULT_READER_PREFS.fontSize,
+          fontFamily: ['sans', 'serif', 'mono'].includes(parsed.fontFamily) ? parsed.fontFamily : DEFAULT_READER_PREFS.fontFamily,
+          lineHeight: typeof parsed.lineHeight === 'number' ? parsed.lineHeight : DEFAULT_READER_PREFS.lineHeight,
+          marginSize: typeof parsed.marginSize === 'number' ? parsed.marginSize : DEFAULT_READER_PREFS.marginSize,
+          textAlignment: ['left', 'center', 'justify'].includes(parsed.textAlignment) ? parsed.textAlignment : DEFAULT_READER_PREFS.textAlignment,
+          readerTheme: ['black', 'dark', 'sepia', 'light'].includes(parsed.readerTheme) ? parsed.readerTheme : DEFAULT_READER_PREFS.readerTheme,
+          scaleFactor: typeof parsed.scaleFactor === 'number' ? Math.max(0.8, Math.min(1.25, parsed.scaleFactor)) : DEFAULT_READER_PREFS.scaleFactor,
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_READER_PREFS;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('yubooks_reader_prefs_v1', JSON.stringify(readerPrefs));
+    } catch {
+      // ignore storage errors
+    }
+  }, [readerPrefs]);
+
+  const updateReaderPref = <K extends keyof ReaderPrefs>(key: K, value: ReaderPrefs[K]) => {
+    setReaderPrefs((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const { fontSize, fontFamily, lineHeight, marginSize, textAlignment, readerTheme, scaleFactor } = readerPrefs;
 
   // Annotation, Notes & Bookmarks
   const [annotations, setAnnotations] = useState<Annotation[]>(book.notes || []);
@@ -90,99 +128,44 @@ export default function ReaderView({
   const [showMoonOptions, setShowMoonOptions] = useState(false);
   const [isBatterySaverActive, setIsBatterySaverActive] = useState(false);
 
-  // Translation state (per-page cache + character glossary for gender consistency)
-  const [showTranslateMenu, setShowTranslateMenu] = useState(false);
-  const [translateLang, setTranslateLang] = useState(TRANSLATION_LANGUAGES[0]);
-  const [translatedPagesCache, setTranslatedPagesCache] = useState<Record<number, string>>({});
-  const [glossaryCache, setGlossaryCache] = useState<CharacterGlossaryEntry[]>([]);
-  const [showTranslatedPage, setShowTranslatedPage] = useState(false);
-  const [isTranslatingPage, setIsTranslatingPage] = useState(false);
-  const [translatePageError, setTranslatePageError] = useState<string | null>(null);
+  // Voice Selector Popup, Side Drawer (Chapters/Bookmarks), and Typography Panel ("A")
+  const [showVoiceSelector, setShowVoiceSelector] = useState(false);
+  const [showSideDrawer, setShowSideDrawer] = useState<'chapters' | 'bookmarks' | null>(null);
+  const [showTypographyPanel, setShowTypographyPanel] = useState(false);
+  const voiceMenuRef = useRef<HTMLDivElement>(null);
+  const voicePanelRef = useRef<HTMLDivElement>(null);
+  const moonMenuRef = useRef<HTMLDivElement>(null);
+  const moonPanelRef = useRef<HTMLDivElement>(null);
+  const suppressHudToggleRef = useRef(false);
 
   useEffect(() => {
-    setTranslatedPagesCache({});
-    setGlossaryCache([]);
-    setShowTranslatedPage(false);
-    setTranslatePageError(null);
-  }, [book.id, translateLang.code]);
-
-  const handleTranslateCurrentPage = async () => {
-    const existing = translatedPagesCache[currentPage];
-    if (existing) {
-      setShowTranslatedPage(true);
-      setShowTranslateMenu(false);
-      return;
-    }
-    const rawPageText = book.content[currentPage - 1] || '';
-    if (!rawPageText.trim()) return;
-    setIsTranslatingPage(true);
-    setTranslatePageError(null);
-    try {
-      let data: any = null;
-      let lastErrMsg = 'Erro ao traduzir';
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          if (isCapacitorNative()) {
-            const translatedText = await translateTextDirect(rawPageText, translateLang.label);
-            data = { translatedText, glossary: glossaryCache };
-            break;
-          }
-          const res = await fetch('/api/translate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: rawPageText,
-              targetLanguage: translateLang.label,
-              glossary: glossaryCache,
-            }),
-          });
-          const rawText = await res.text();
-          let parsed: any = null;
-          try {
-            parsed = rawText ? JSON.parse(rawText) : null;
-          } catch {
-            throw new Error('Conexão instável durante a tradução. Tente novamente.');
-          }
-          if (!res.ok || !parsed) {
-            throw new Error(parsed?.error || 'Erro ao traduzir');
-          }
-          data = parsed;
-          break;
-        } catch (e: any) {
-          const msg = typeof e?.message === 'string' ? e.message : 'Erro ao traduzir';
-          lastErrMsg = /expected pattern|unexpected token|json/i.test(msg)
-            ? 'Conexão instável durante a tradução. Tente novamente.'
-            : msg;
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 500));
-          }
-        }
+    if (!showVoiceSelector && !showMoonOptions) return;
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        showVoiceSelector &&
+        target &&
+        !voiceMenuRef.current?.contains(target) &&
+        !voicePanelRef.current?.contains(target)
+      ) {
+        setShowVoiceSelector(false);
+        suppressHudToggleRef.current = true;
       }
-      if (!data) {
-        throw new Error(lastErrMsg);
+      if (
+        showMoonOptions &&
+        target &&
+        !moonMenuRef.current?.contains(target) &&
+        !moonPanelRef.current?.contains(target)
+      ) {
+        setShowMoonOptions(false);
+        suppressHudToggleRef.current = true;
       }
-      setTranslatedPagesCache((prev) => ({
-        ...prev,
-        [currentPage]: data.translatedText || '',
-      }));
-      if (Array.isArray(data.glossary)) {
-        setGlossaryCache(data.glossary);
-      }
-      setShowTranslatedPage(true);
-      setShowTranslateMenu(false);
-    } catch (err: any) {
-      setTranslatePageError(err?.message || 'Erro ao traduzir');
-    } finally {
-      setIsTranslatingPage(false);
-    }
-  };
+    };
+    document.addEventListener('pointerdown', handleOutsidePointerDown, true);
+    return () => document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+  }, [showVoiceSelector, showMoonOptions]);
 
-  // Voice Selector Popup & Side Drawer
-  const [showVoiceSelector, setShowVoiceSelector] = useState(false);
-  const [showSideDrawer, setShowSideDrawer] = useState<'index' | 'bookmarks' | 'settings' | null>(null);
-
-  // Layout Zoom & Rename Modal
-  const [scaleFactor, setScaleFactor] = useState(1.0);
+  // Rename Modal
   const [isRenaming, setIsRenaming] = useState(false);
   const [newTitle, setNewTitle] = useState(book.title);
   const [newAuthor, setNewAuthor] = useState(book.author);
@@ -260,6 +243,48 @@ export default function ReaderView({
     return splitTextIntoChunks(book.content[currentPage - 1] || '', 200);
   }, [book.content, currentPage]);
 
+  // Auto-detect chapter headings across the book
+  const detectedChapters = useMemo(() => {
+    const headingRegex = /^(cap[ií]tulo|chapter|parte|part|pr[oó]logo|prologue|ep[ií]logo|epilogue|introdu[cç][aã]o|introduction|pref[aá]cio|preface|ato|act|livro|book|se[cç][aã]o|section)\b[\s:.\-–—0-9IVXLCDM]*/i;
+    const romanRegex = /^(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII|XIII|XIV|XV|XVI|XVII|XVIII|XIX|XX)\.?$/;
+    const found: { title: string; page: number }[] = [];
+
+    book.content.forEach((pageText, pageIdx) => {
+      if (!pageText) return;
+      const lines = pageText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+        .slice(0, 8);
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (line.length <= 72 && headingRegex.test(line) && !/[,;]$/.test(line)) {
+          let label = line;
+          const next = lines[i + 1];
+          if (
+            next &&
+            next.length <= 48 &&
+            !/[.!?]$/.test(next) &&
+            /^(cap[ií]tulo|chapter|parte|part)\s+([0-9]+|[IVXLCDM]+)\.?$/i.test(line)
+          ) {
+            label = `${line} — ${next}`;
+          }
+          found.push({ title: label, page: pageIdx + 1 });
+          break;
+        }
+        if (i <= 2 && romanRegex.test(line)) {
+          const next = lines[i + 1];
+          const label = next && next.length <= 48 && !/[.!?]$/.test(next) ? `${line} — ${next}` : `Capítulo ${line}`;
+          found.push({ title: label, page: pageIdx + 1 });
+          break;
+        }
+      }
+    });
+
+    return found;
+  }, [book.content]);
+
   // In-book search matches across all pages
   const searchMatches = useMemo(() => {
     const query = bookSearchQuery.trim().toLowerCase();
@@ -289,26 +314,6 @@ export default function ReaderView({
     return results;
   }, [bookSearchQuery, book.content]);
 
-  // Sort device voices so Portuguese Siri and Portuguese voices appear at the top
-  const sortedVoices = useMemo(() => {
-    return [...voices].sort((a, b) => {
-      const aPt = a.lang.toLowerCase().startsWith('pt');
-      const bPt = b.lang.toLowerCase().startsWith('pt');
-      const aSiri = a.name.toLowerCase().includes('siri');
-      const bSiri = b.name.toLowerCase().includes('siri');
-
-      if (aPt && aSiri && !(bPt && bSiri)) return -1;
-      if (!(aPt && aSiri) && bPt && bSiri) return 1;
-
-      if (aPt && !bPt) return -1;
-      if (!aPt && bPt) return 1;
-
-      if (aSiri && !bSiri) return -1;
-      if (!aSiri && bSiri) return 1;
-
-      return a.name.localeCompare(b.name);
-    });
-  }, [voices]);
 
   const jumpToPage = (targetPage: number) => {
     const safePage = Math.max(1, Math.min(book.totalPages || 1, targetPage));
@@ -638,34 +643,58 @@ export default function ReaderView({
     return `${m}:${s < 10 ? '0' : ''}${s}`;
   };
 
-  const isMalePresetSelected = selectedVoiceUri === LOCAL_MALE_VOICE_URI;
-  const isFemalePresetSelected = selectedVoiceUri === LOCAL_FEMALE_VOICE_URI;
-  const effectiveVoiceUri = selectedVoiceUri || DEFAULT_BACKGROUND_VOICE_URI;
+  const effectiveVoiceUri = normalizeToEdgeVoiceUri(selectedVoiceUri);
+
+  const READER_THEMES: { id: ReaderThemeId; label: string; bg: string; text: string; isLight: boolean; swatchBorder: string }[] = [
+    { id: 'black', label: 'Preto', bg: '#000000', text: '#e5e7eb', isLight: false, swatchBorder: 'rgba(255,255,255,0.22)' },
+    { id: 'dark', label: 'Escuro', bg: '#14151b', text: '#e5e7eb', isLight: false, swatchBorder: 'rgba(255,255,255,0.22)' },
+    { id: 'sepia', label: 'Sépia', bg: '#f4ecd8', text: '#3b2f1e', isLight: true, swatchBorder: 'rgba(59,47,30,0.28)' },
+    { id: 'light', label: 'Claro', bg: '#f8fafc', text: '#1e293b', isLight: true, swatchBorder: 'rgba(15,23,42,0.2)' },
+  ];
+  const activeReaderTheme = READER_THEMES.find((t) => t.id === readerTheme) || READER_THEMES[0];
+  const fontFamilyClass = fontFamily === 'serif' ? 'font-serif' : fontFamily === 'mono' ? 'font-mono' : 'font-sans';
+  const effectiveFontSize = Math.round(fontSize * scaleFactor * 10) / 10;
 
   return (
     <div
-      className="app-shell z-50 flex flex-col bg-gray-50 dark:bg-[#07070b] select-text animate-fade-in text-gray-800 dark:text-gray-200"
+      className="app-shell z-50 select-text animate-fade-in transition-colors duration-300"
       style={{
-        transform: `scale(${scaleFactor})`,
-        transition: 'transform 0.3s cubic-bezier(0.16, 1, 0.3, 1)',
+        backgroundColor: activeReaderTheme.bg,
+        color: activeReaderTheme.text,
       }}
     >
-      {/* Background vector glass blobs */}
-      <div className="absolute inset-0 overflow-hidden pointer-events-none">
-        <div className="absolute -top-40 -left-40 w-96 h-96 rounded-full bg-blue-500/10 blur-[100px] animate-pulse" />
-        <div className="absolute -bottom-40 -right-40 w-96 h-96 rounded-full bg-purple-500/10 blur-[100px] animate-pulse" />
-      </div>
-
-      {/* 1. Header Control Panel HUD */}
-      {showHUD && (
-        <header className="liquid-glass border-b border-white/10 px-4 pt-[calc(1rem+env(safe-area-inset-top))] pb-4 flex items-center justify-between z-40 relative animate-slide-down">
-          <div className="flex items-center gap-4">
+      {/* 1. Header Control Panel HUD (Independent Fixed Overlay — zero layout shift, subtle gradient + blur) */}
+      <header
+        aria-hidden={!showHUD}
+        className={`app-fixed-header select-none transition-all duration-250 ease-out ${
+          showHUD ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-3'
+        }`}
+      >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 z-0"
+          style={{
+            height: 'calc(92px + env(safe-area-inset-top))',
+            background: `linear-gradient(to bottom, ${activeReaderTheme.bg}57 0%, ${activeReaderTheme.bg}24 52%, transparent 100%)`,
+            WebkitBackdropFilter: 'blur(18px) saturate(1.4)',
+            backdropFilter: 'blur(18px) saturate(1.4)',
+            WebkitMaskImage:
+              'linear-gradient(to bottom, black 0%, black 50%, transparent 100%)',
+            maskImage:
+              'linear-gradient(to bottom, black 0%, black 50%, transparent 100%)',
+          }}
+        />
+        <div className="app-fixed-header-inner px-4 pt-[calc(0.65rem+env(safe-area-inset-top))] pb-3 flex items-center justify-between">
+          <div className={`flex items-center gap-4 ${showHUD ? 'app-fixed-header-item' : 'pointer-events-none'}`}>
             <button onClick={onClose} className="p-2 -ml-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition" title="Voltar">
               <ChevronLeft className="w-6 h-6" />
             </button>
             <button
               onClick={() => {
                 setShowBookSearch(!showBookSearch);
+                setShowMoonOptions(false);
+                setShowSideDrawer(null);
+                setShowTypographyPanel(false);
                 if (showBookSearch) setBookSearchQuery('');
               }}
               className={`p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition ${showBookSearch ? 'bg-white/10 text-white' : ''}`}
@@ -674,119 +703,33 @@ export default function ReaderView({
               <Search className="w-5 h-5" />
             </button>
           </div>
-          <div className="flex items-center gap-2">
-            {/* Botão de Traduzir */}
-            <div className="relative">
-              <button
-                onClick={() => {
-                  setShowTranslateMenu(!showTranslateMenu);
-                  setShowMoonOptions(false);
-                }}
-                className={`p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition flex items-center justify-center relative ${
-                  showTranslateMenu || showTranslatedPage || isTranslatingThisBook ? 'bg-white/10 text-white' : ''
-                }`}
-                title="Traduzir"
-              >
-                {isTranslatingPage || isTranslatingThisBook ? (
-                  <Loader2 className="w-5 h-5 animate-spin" style={{ color: accentColor }} />
-                ) : (
-                  <Languages className="w-5 h-5" />
-                )}
-              </button>
-
-              {showTranslateMenu && (
-                <>
-                  <div className="fixed inset-0 z-40" onClick={() => setShowTranslateMenu(false)} />
-                  <div className="absolute right-0 top-11 z-50 w-64 bg-[#09090f] border border-white/10 rounded-2xl shadow-2xl p-3.5 text-white flex flex-col gap-3 animate-scale-up">
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {TRANSLATION_LANGUAGES.map((lang) => {
-                        const active = translateLang.code === lang.code;
-                        return (
-                          <button
-                            key={lang.code}
-                            type="button"
-                            onClick={() => setTranslateLang(lang)}
-                            className={`py-1.5 px-2 rounded-xl text-xs font-medium transition ${
-                              active
-                                ? 'text-white shadow-sm'
-                                : 'bg-white/5 hover:bg-white/10 text-gray-300 border border-white/5'
-                            }`}
-                            style={active ? { backgroundColor: accentColor } : undefined}
-                          >
-                            {lang.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {translatePageError && (
-                      <p className="text-[11px] text-red-400">{translatePageError}</p>
-                    )}
-
-                    <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2.5">
-                      <button
-                        type="button"
-                        onClick={handleTranslateCurrentPage}
-                        disabled={isTranslatingPage}
-                        className="w-full py-2 px-3 rounded-xl text-xs font-semibold text-white flex items-center justify-center gap-1.5 disabled:opacity-50 transition"
-                        style={{ backgroundColor: accentColor }}
-                      >
-                        {isTranslatingPage && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        <span>Traduzir Página</span>
-                      </button>
-
-                      {onStartTranslateBook && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onStartTranslateBook(book, translateLang.code, translateLang.label);
-                            setShowTranslateMenu(false);
-                          }}
-                          disabled={isTranslatingThisBook}
-                          className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-white/10 hover:bg-white/15 border border-white/10 text-white flex items-center justify-center gap-1.5 disabled:opacity-50 transition"
-                        >
-                          {isTranslatingThisBook && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          <span>
-                            {isTranslatingThisBook && translationProgressLabel
-                              ? `Traduzindo ${translationProgressLabel}`
-                              : 'Traduzir Livro'}
-                          </span>
-                        </button>
-                      )}
-
-                      {translatedPagesCache[currentPage] && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowTranslatedPage((v) => !v);
-                            setShowTranslateMenu(false);
-                          }}
-                          className="w-full py-1.5 px-3 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 text-gray-300 border border-white/5 transition"
-                        >
-                          {showTranslatedPage ? 'Ver Original' : 'Ver Tradução'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-
-            {/* Botão de Lista / Navegação */}
+          <div className={`flex items-center gap-2 ${showHUD ? 'app-fixed-header-item' : 'pointer-events-none'}`}>
+            {/* Botão de Lista (Capítulos e Marcadores) */}
             <button
-              onClick={() => setShowSideDrawer(showSideDrawer === 'index' ? null : 'index')}
-              className={`p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition ${showSideDrawer === 'index' ? 'bg-white/10 text-white' : ''}`}
-              title="Páginas e Marcadores"
+              onClick={() => {
+                setShowSideDrawer(showSideDrawer ? null : 'chapters');
+                setShowTypographyPanel(false);
+                setShowMoonOptions(false);
+                setShowBookSearch(false);
+              }}
+              className={`p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition ${showSideDrawer ? 'bg-white/15 text-white' : ''}`}
+              title="Capítulos e Marcadores"
             >
               <List className="w-5 h-5" />
             </button>
 
             {/* Botão de Lua (Timer de Leitura e Economia de Bateria) */}
-            <div className="relative">
+            <div ref={moonMenuRef} className="relative">
               <button
-                onClick={() => setShowMoonOptions(!showMoonOptions)}
+                onClick={() => {
+                  setShowMoonOptions((prev) => !prev);
+                  setShowSideDrawer(null);
+                  setShowTypographyPanel(false);
+                  setShowBookSearch(false);
+                  setShowVoiceSelector(false);
+                }}
                 className={`p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition flex items-center justify-center relative ${
-                  showMoonOptions || isBatterySaverActive || sleepTimeLeft !== null ? 'bg-white/10 text-amber-300' : ''
+                  showMoonOptions ? 'bg-white/15 text-amber-300' : isBatterySaverActive || sleepTimeLeft !== null ? 'bg-white/10 text-amber-300' : ''
                 }`}
                 title="Opções Noturnas (Timer / Economia de Bateria)"
               >
@@ -797,94 +740,32 @@ export default function ReaderView({
                   </span>
                 )}
               </button>
-
-              {showMoonOptions && (
-                <>
-                  <div className="fixed inset-0 z-40" onClick={() => setShowMoonOptions(false)} />
-                  <div className="absolute right-0 top-11 z-50 w-72 bg-[#09090f] border border-white/10 rounded-2xl shadow-2xl p-4 text-white flex flex-col gap-3 animate-scale-up">
-                    <div className="border-b border-white/10 pb-3">
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-xs font-bold flex items-center gap-1.5 text-white">
-                          <Timer className="w-4 h-4 text-amber-400" />
-                          Timer de Leitura
-                        </span>
-                        {sleepTimeLeft !== null && (
-                          <span className="text-[10px] font-mono bg-amber-400/20 text-amber-300 px-2 py-0.5 rounded-full border border-amber-400/30">
-                            {formatSleepTimer()}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-gray-400 mb-2.5">
-                        Defina o tempo para encerrar a leitura e o áudio automaticamente:
-                      </p>
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {[
-                          { label: 'Off', mins: null },
-                          { label: '5 min', mins: 5 },
-                          { label: '10 min', mins: 10 },
-                          { label: '15 min', mins: 15 },
-                          { label: '30 min', mins: 30 },
-                          { label: '60 min', mins: 60 },
-                        ].map((opt) => {
-                          const isSelected =
-                            (opt.mins === null && sleepTimeLeft === null) ||
-                            (opt.mins !== null && selectedSleepDuration === opt.mins);
-                          return (
-                            <button
-                              key={opt.label}
-                              onClick={() => audioActions.setSleepTimer(opt.mins)}
-                              className={`py-1.5 px-2 rounded-xl text-xs font-medium transition ${
-                                isSelected
-                                  ? 'bg-amber-400 text-black font-bold shadow-md'
-                                  : 'bg-white/5 hover:bg-white/10 text-gray-300 border border-white/5'
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div>
-                      <button
-                        onClick={() => {
-                          setShowMoonOptions(false);
-                          setIsBatterySaverActive(true);
-                        }}
-                        className="w-full flex items-center justify-between p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/5 hover:border-white/20 transition text-left group"
-                      >
-                        <div className="flex items-center gap-2.5">
-                          <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-400 group-hover:bg-emerald-500/20 transition">
-                            <Moon className="w-4 h-4" />
-                          </div>
-                          <div className="flex flex-col">
-                            <span className="text-xs font-semibold text-white">Modo Economia de Bateria</span>
-                            <span className="text-[10px] text-gray-400">Deixa a tela preta (leitura continua)</span>
-                          </div>
-                        </div>
-                        <ChevronRight className="w-4 h-4 text-gray-400" />
-                      </button>
-                    </div>
-                  </div>
-                </>
-              )}
             </div>
 
+            {/* Botão "A" (Tipografia, Fonte e Aparência do Livro) */}
             <button
-              onClick={() => setShowSideDrawer(showSideDrawer === 'settings' ? null : 'settings')}
-              className={`p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition flex items-center justify-center ${showSideDrawer === 'settings' ? 'bg-white/10 text-white' : ''}`}
-              title="Configurações de Leitura"
+              onClick={() => {
+                setShowTypographyPanel(!showTypographyPanel);
+                setShowSideDrawer(null);
+                setShowMoonOptions(false);
+                setShowBookSearch(false);
+              }}
+              className={`p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition flex items-center justify-center ${showTypographyPanel ? 'bg-white/15 text-white' : ''}`}
+              title="Fonte e Aparência do Livro"
             >
               <span className="font-serif font-bold text-lg leading-none" style={{ display: 'inline-block', width: '20px', height: '20px' }}>A</span>
             </button>
           </div>
-        </header>
-      )}
+        </div>
+      </header>
 
-      {/* Search overlay inside book */}
-      {showBookSearch && showHUD && (
-        <div className="p-3 bg-[#09090f] border-b border-white/10 animate-fade-in flex flex-col gap-2 relative z-30">
+      {/* Search overlay inside book (Independent Fixed Overlay) */}
+      {showBookSearch && (
+        <div
+          className={`fixed left-3 right-3 top-[calc(4.6rem+env(safe-area-inset-top))] p-3.5 rounded-3xl liquid-glass border border-black/[0.08] dark:border-white/15 shadow-2xl flex flex-col gap-2 z-30 transition-all duration-200 ${
+            showHUD ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 -translate-y-2 pointer-events-none'
+          }`}
+        >
           <div className="flex items-center gap-2">
             <Search className="w-4 h-4 text-gray-400 ml-1 flex-shrink-0" />
             <input
@@ -974,14 +855,20 @@ export default function ReaderView({
         </div>
       )}
 
-      {/* 2. Primary Immersive Reading Stage Content */}
+      {/* 2. Primary Immersive Reading Stage Content — constant padding so text NEVER jumps */}
       <main
         ref={readerContentRef}
-        onClick={() => setShowHUD(!showHUD)}
+        onClick={() => {
+          if (suppressHudToggleRef.current) {
+            suppressHudToggleRef.current = false;
+            return;
+          }
+          setShowHUD(!showHUD);
+        }}
         onMouseUp={handleTextSelection}
-        className="flex-1 overflow-y-auto no-scrollbar py-12 px-6 flex flex-col justify-between cursor-pointer max-w-3xl mx-auto w-full transition-all duration-300"
+        className={`w-full h-full overflow-y-auto native-scroll no-scrollbar pt-[calc(5rem+env(safe-area-inset-top))] pb-[calc(7.5rem+env(safe-area-inset-bottom))] flex flex-col justify-between cursor-pointer max-w-3xl mx-auto ${fontFamilyClass}`}
         style={{
-          fontSize: `${fontSize}px`,
+          fontSize: `${effectiveFontSize}px`,
           lineHeight: lineHeight,
           paddingLeft: `${marginSize}px`,
           paddingRight: `${marginSize}px`,
@@ -989,50 +876,46 @@ export default function ReaderView({
         }}
       >
         <div className="select-text">
-          {showTranslatedPage && translatedPagesCache[currentPage] ? (
-            <div className="whitespace-pre-wrap leading-relaxed">
-              {translatedPagesCache[currentPage]}
-            </div>
-          ) : (
-            renderHighlightedContent()
-          )}
+          {renderHighlightedContent()}
         </div>
 
-        <div className="mt-12 text-center select-none flex items-center justify-between border-t border-gray-100 dark:border-white/5 pt-4 text-[10px] font-mono text-gray-500">
+        <div className="mt-12 text-center select-none flex items-center justify-between border-t border-gray-200 dark:border-white/5 pt-4 text-[10px] font-mono text-gray-500">
           <span>{book.format} eBook Document</span>
           <span>Página {currentPage} de {book.totalPages}</span>
           <span>{Math.round(((currentPage - 1) / (book.totalPages - 1 || 1)) * 100)}% lido</span>
         </div>
       </main>
 
-      {/* Floating page turn chevrons */}
-      {showHUD && (
-        <>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              if (currentPage > 1) jumpToPage(currentPage - 1);
-            }}
-            disabled={currentPage === 1}
-            className="fixed left-4 top-1/2 -translate-y-1/2 p-3 rounded-full bg-black/40 hover:bg-black/60 text-white border border-white/10 shadow-2xl z-40 transition hover:scale-110 active:scale-95 disabled:opacity-20 disabled:pointer-events-none"
-            title="Página Anterior"
-          >
-            <ChevronLeft className="w-6 h-6" />
-          </button>
+      {/* Floating page turn chevrons (Independent Fixed Overlays) */}
+      <button
+        onClick={(e) => {
+          e.stopPropagation();
+          if (currentPage > 1) jumpToPage(currentPage - 1);
+        }}
+        disabled={currentPage === 1}
+        aria-hidden={!showHUD}
+        className={`fixed left-3 top-1/2 -translate-y-1/2 p-3 rounded-full liquid-glass hover:brightness-110 shadow-2xl z-30 transition-all duration-200 active:scale-95 disabled:opacity-20 disabled:pointer-events-none ${
+          showHUD ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        title="Página Anterior"
+      >
+        <ChevronLeft className="w-6 h-6" />
+      </button>
 
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              if (currentPage < book.totalPages) jumpToPage(currentPage + 1);
-            }}
-            disabled={currentPage === book.totalPages}
-            className="fixed right-4 top-1/2 -translate-y-1/2 p-3 rounded-full bg-black/40 hover:bg-black/60 text-white border border-white/10 shadow-2xl z-40 transition hover:scale-110 active:scale-95 disabled:opacity-20 disabled:pointer-events-none"
-            title="Próxima Página"
-          >
-            <ChevronRight className="w-6 h-6" />
-          </button>
-        </>
-      )}
+      <button
+        onClick={(e) => {
+          e.stopPropagation();
+          if (currentPage < book.totalPages) jumpToPage(currentPage + 1);
+        }}
+        disabled={currentPage === book.totalPages}
+        aria-hidden={!showHUD}
+        className={`fixed right-3 top-1/2 -translate-y-1/2 p-3 rounded-full liquid-glass hover:brightness-110 shadow-2xl z-30 transition-all duration-200 active:scale-95 disabled:opacity-20 disabled:pointer-events-none ${
+          showHUD ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+        title="Próxima Página"
+      >
+        <ChevronRight className="w-6 h-6" />
+      </button>
 
       {/* Floating Toolbar annotation selector popup */}
       {showAnnotationCreator && (
@@ -1139,13 +1022,23 @@ export default function ReaderView({
         </div>
       )}
 
-      {/* 3. Bottom Player HUD / TTS controls */}
-      {showHUD && (
-        <footer className="liquid-glass border-t border-white/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] z-40 relative flex flex-col gap-2 animate-slide-up select-none">
+      {/* 3. Bottom Player HUD / TTS controls (Independent Fixed Overlay — zero layout shift) */}
+      <footer
+        aria-hidden={!showHUD}
+        className={`fixed bottom-0 left-0 right-0 liquid-glass border-t border-black/[0.06] dark:border-white/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] z-40 flex flex-col gap-2 select-none transition-all duration-250 ease-out ${
+          showHUD ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-3 pointer-events-none'
+        }`}
+      >
           {ttsErrorMessage && (
-            <div className="flex items-center justify-between bg-red-500/20 border border-red-500/30 rounded-xl px-3 py-2 text-[11px] text-red-200 mb-2">
+            <div className="flex items-center justify-between gap-2 bg-red-500/20 border border-red-500/30 rounded-xl px-3 py-2 text-[11px] text-red-200 mb-2">
               <span className="flex-1 text-left">{ttsErrorMessage}</span>
-              <button onClick={() => audioActions.clearError()} className="text-red-400 hover:text-white ml-2 transition font-mono font-bold">✕</button>
+              <button
+                onClick={() => audioActions.play()}
+                className="px-2 py-1 rounded-lg bg-red-500/30 hover:bg-red-500/40 text-white text-[10px] font-semibold flex-shrink-0 transition"
+              >
+                Tentar
+              </button>
+              <button onClick={() => audioActions.clearError()} className="text-red-400 hover:text-white transition font-mono font-bold">✕</button>
             </div>
           )}
 
@@ -1168,145 +1061,20 @@ export default function ReaderView({
             </button>
 
             <div className="flex items-center gap-1.5 flex-shrink-0">
-              <div className="relative">
+              <div ref={voiceMenuRef} className="relative">
                 <button
-                  onClick={() => setShowVoiceSelector(!showVoiceSelector)}
-                  className="p-2 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition flex-shrink-0"
+                  onClick={() => {
+                    setShowVoiceSelector((prev) => !prev);
+                    setShowMoonOptions(false);
+                    setShowSideDrawer(null);
+                    setShowTypographyPanel(false);
+                  }}
+                  className={`p-2 rounded-full hover:bg-white/10 transition flex-shrink-0 flex items-center justify-center ${showVoiceSelector ? 'bg-white/15 text-white' : 'text-gray-400 hover:text-white'}`}
                   title="Mais Opções"
+                  aria-expanded={showVoiceSelector}
                 >
                   <MoreVertical className="w-5 h-5" />
                 </button>
-
-                {showVoiceSelector && (
-                  <>
-                    <div className="fixed inset-0 z-10" onClick={() => setShowVoiceSelector(false)} />
-                    <div className="absolute bottom-14 left-0 mt-2 w-72 rounded-2xl bg-[#09090f]/95 backdrop-blur-xl border border-white/10 z-20 shadow-2xl p-4 flex flex-col gap-3">
-                      <div>
-                        <div className="text-[10px] font-mono text-gray-400 font-bold uppercase tracking-wider mb-2">Velocidade</div>
-                        <div className="flex justify-between items-center bg-white/5 rounded-xl p-1">
-                          {[0.75, 1.0, 1.25, 1.5, 2.0].map((s) => (
-                            <button
-                              key={s}
-                              onClick={() => audioActions.setSpeed(s)}
-                              className={`px-2.5 py-1 rounded-lg text-xs transition ${speechSpeed === s ? 'bg-white/20 text-white font-bold' : 'text-gray-400 hover:text-white'}`}
-                            >
-                              {s}x
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="flex items-center justify-between text-[10px] font-mono text-gray-400 font-bold uppercase tracking-wider mb-2">
-                          <span>Tom (Pitch)</span>
-                          <span className="text-white">{speechPitch.toFixed(1)}</span>
-                        </div>
-                        <div className="flex justify-between items-center bg-white/5 rounded-xl p-1">
-                          {[0.8, 0.9, 1.0, 1.1, 1.2].map((p) => (
-                            <button
-                              key={p}
-                              onClick={() => audioActions.setPitch(p)}
-                              className={`px-2.5 py-1 rounded-lg text-xs transition ${Math.abs(speechPitch - p) < 0.05 ? 'bg-white/20 text-white font-bold' : 'text-gray-400 hover:text-white'}`}
-                            >
-                              {p.toFixed(1)}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[10px] font-mono text-gray-400 font-bold uppercase tracking-wider mb-2">Vozes de Leitura</div>
-                        <div className="flex flex-col gap-1 max-h-56 overflow-y-auto pr-1 no-scrollbar">
-                          <div className="text-[9px] font-mono text-emerald-400/90 uppercase tracking-wider px-2 pt-1 pb-1">
-                            Vozes Naturais
-                          </div>
-                          {neuralVoices.map((nv) => {
-                            const uri = `neural:${nv.id}`;
-                            const isSelected = effectiveVoiceUri === uri;
-                            return (
-                              <button
-                                key={uri}
-                                onClick={() => {
-                                  audioActions.setVoiceUri(uri);
-                                  setShowVoiceSelector(false);
-                                }}
-                                className={`w-full text-left px-2 py-2 rounded-xl text-xs transition flex items-center justify-between ${isSelected ? 'text-white font-medium bg-white/10' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
-                              >
-                                <span className="truncate max-w-[200px]">{nv.name}</span>
-                                {isSelected && <Check className="w-3.5 h-3.5 text-white flex-shrink-0" />}
-                              </button>
-                            );
-                          })}
-
-                          <div className="text-[9px] font-mono text-gray-500 uppercase tracking-wider px-2 pt-2 pb-1">
-                            Vozes Locais
-                          </div>
-
-                          {/* Local Male Preset */}
-                          <button
-                            onClick={() => {
-                              audioActions.setVoiceUri(LOCAL_MALE_VOICE_URI);
-                              setShowVoiceSelector(false);
-                            }}
-                            className={`w-full text-left px-2 py-2 rounded-xl text-xs transition flex items-center justify-between ${isMalePresetSelected ? 'text-white font-medium bg-white/10' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
-                          >
-                            <div className="min-w-0 pr-2">
-                              <span className="block truncate">Masculina</span>
-                              {resolvedMaleVoice && (
-                                <span className="block text-[9px] text-gray-500 truncate">
-                                  {resolvedMaleVoice.name}
-                                </span>
-                              )}
-                            </div>
-                            {isMalePresetSelected && <Check className="w-3.5 h-3.5 text-white flex-shrink-0" />}
-                          </button>
-
-                          {/* Local Female Preset */}
-                          <button
-                            onClick={() => {
-                              audioActions.setVoiceUri(LOCAL_FEMALE_VOICE_URI);
-                              setShowVoiceSelector(false);
-                            }}
-                            className={`w-full text-left px-2 py-2 rounded-xl text-xs transition flex items-center justify-between ${isFemalePresetSelected ? 'text-white font-medium bg-white/10' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
-                          >
-                            <div className="min-w-0 pr-2">
-                              <span className="block truncate">Feminina</span>
-                              {resolvedFemaleVoice && (
-                                <span className="block text-[9px] text-gray-500 truncate">
-                                  {resolvedFemaleVoice.name}
-                                </span>
-                              )}
-                            </div>
-                            {isFemalePresetSelected && <Check className="w-3.5 h-3.5 text-white flex-shrink-0" />}
-                          </button>
-
-                          <div className="text-[9px] font-mono text-gray-500 uppercase tracking-wider px-2 pt-2 pb-1">
-                            Dispositivo
-                          </div>
-                          {sortedVoices.map((v, index) => {
-                            const isSelected =
-                              !isLocalPresetVoiceUri(selectedVoiceUri) &&
-                              selectedVoiceUri === v.voiceURI;
-                            return (
-                              <button
-                                key={v.voiceURI || index}
-                                onClick={() => {
-                                  audioActions.setVoiceUri(v.voiceURI);
-                                  setShowVoiceSelector(false);
-                                }}
-                                className={`w-full text-left px-2 py-2 rounded-xl text-xs transition flex items-center justify-between ${isSelected ? 'text-white font-medium bg-white/10' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
-                              >
-                                <span className="truncate max-w-[200px]">{v.name} ({v.lang})</span>
-                                {isSelected && <Check className="w-3.5 h-3.5 text-white flex-shrink-0" />}
-                              </button>
-                            );
-                          })}
-                          {sortedVoices.length === 0 && (
-                            <div className="text-xs text-gray-500 text-center py-2">Nenhuma voz local encontrada no dispositivo.</div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </>
-                )}
               </div>
 
               <button
@@ -1357,115 +1125,412 @@ export default function ReaderView({
             </div>
           </div>
 
-          <div className="flex justify-between items-center px-2 mt-1 mb-1 text-xs text-gray-400 font-normal">
-            <span className="truncate max-w-[70%]">{book.title}</span>
-            <span>Pág. {currentPage} de {book.totalPages}</span>
+          <div className="flex justify-between items-center gap-2 px-2 mt-1 mb-1 text-xs text-gray-400 font-normal">
+            <span className="truncate max-w-[200px] sm:max-w-[280px]">{book.title}</span>
+            <span className="flex-shrink-0">Pág. {currentPage} de {book.totalPages}</span>
           </div>
-        </footer>
-      )}
+      </footer>
 
-      {/* 4. Index / Bookmarks side navigation panel drawer */}
+      {/* 4. Chapters & Bookmarks floating Liquid Glass panel ("List" button) */}
       {showSideDrawer && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-md animate-fade-in"
+          className="fixed inset-0 z-50 bg-transparent animate-fade-in"
           onClick={() => setShowSideDrawer(null)}
         >
           <div
-            className="w-80 h-full liquid-glass border-l border-white/20 p-6 shadow-2xl flex flex-col justify-between animate-slide-left"
+            className="fixed right-3 top-[calc(4.6rem+env(safe-area-inset-top))] bottom-[max(1rem,env(safe-area-inset-bottom))] w-[min(328px,calc(100vw-24px))] rounded-3xl liquid-glass border border-black/10 dark:border-white/15 p-5 shadow-2xl flex flex-col animate-scale-up"
             onClick={(e) => e.stopPropagation()}
           >
-            <div>
-              <div className="flex justify-between items-center mb-6">
-                <h4 className="font-display font-semibold text-lg text-white">Navegação</h4>
-                <button onClick={() => setShowSideDrawer(null)} className="p-1.5 rounded-full hover:bg-white/10 text-gray-400 hover:text-white transition">
-                  <X className="w-5 h-5" />
+            <div className="flex justify-between items-center mb-4">
+              <h4 className="font-display font-semibold text-base text-slate-900 dark:text-white flex items-center gap-2">
+                <BookOpen className="w-4 h-4" style={{ color: accentColor }} />
+                Sumário
+              </h4>
+              <button
+                onClick={() => setShowSideDrawer(null)}
+                className="p-2 -mr-1 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-slate-500 dark:text-gray-300 transition"
+                aria-label="Fechar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex gap-1 bg-black/5 dark:bg-white/10 rounded-2xl p-1 mb-4 border border-black/5 dark:border-white/10">
+              {[
+                { id: 'chapters' as const, label: `Capítulos${detectedChapters.length > 0 ? ` (${detectedChapters.length})` : ''}` },
+                { id: 'bookmarks' as const, label: `Marcadores${bookmarks.length > 0 ? ` (${bookmarks.length})` : ''}` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  onClick={() => setShowSideDrawer(tab.id)}
+                  className={`flex-1 py-2 rounded-xl text-xs font-semibold transition ${
+                    showSideDrawer === tab.id
+                      ? 'bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-sm'
+                      : 'bg-transparent text-slate-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {tab.label}
                 </button>
-              </div>
+              ))}
+            </div>
 
-              <div className="flex gap-1 bg-white/5 rounded-xl p-1 mb-6 border border-white/5">
-                {[
-                  { id: 'index' as const, label: 'Páginas' },
-                  { id: 'bookmarks' as const, label: 'Marcadores' },
-                ].map((tab) => (
-                  <button
-                    key={tab.id}
-                    onClick={() => setShowSideDrawer(tab.id)}
-                    className={`flex-1 py-1.5 rounded-lg text-xs font-semibold transition ${
-                      showSideDrawer === tab.id
-                        ? 'bg-white/10 text-white shadow-sm'
-                        : 'bg-transparent text-gray-400 hover:text-white'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
+            <div className="flex-1 overflow-y-auto no-scrollbar pr-0.5 flex flex-col gap-3">
+              {showSideDrawer === 'chapters' && (
+                <>
+                  {detectedChapters.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400 px-1">
+                        Capítulos detectados
+                      </span>
+                      {detectedChapters.map((ch, idx) => {
+                        const isActiveChapter =
+                          currentPage >= ch.page &&
+                          (idx === detectedChapters.length - 1 || currentPage < detectedChapters[idx + 1].page);
+                        return (
+                          <button
+                            key={`${ch.page}-${idx}`}
+                            onClick={() => {
+                              jumpToPage(ch.page);
+                              setShowSideDrawer(null);
+                            }}
+                            className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-2xl text-left border transition ${
+                              isActiveChapter
+                                ? 'text-white border-transparent shadow-sm'
+                                : 'bg-black/[0.04] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] border-black/5 dark:border-white/10 text-slate-800 dark:text-gray-100'
+                            }`}
+                            style={isActiveChapter ? { backgroundColor: accentColor } : undefined}
+                          >
+                            <span className="text-xs font-medium truncate">{ch.title}</span>
+                            <span
+                              className={`text-[10px] font-mono flex-shrink-0 px-1.5 py-0.5 rounded-lg ${
+                                isActiveChapter ? 'bg-white/20 text-white' : 'bg-black/5 dark:bg-white/10 text-slate-500 dark:text-gray-300'
+                              }`}
+                            >
+                              p. {ch.page}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
 
-              <div className="overflow-y-auto max-h-[65vh] no-scrollbar pr-1 flex flex-col gap-2">
-                {showSideDrawer === 'index' && (
-                  <div className="grid grid-cols-4 gap-2">
-                    {book.content.map((_, i) => (
-                      <button
-                        key={i}
-                        onClick={() => {
-                          jumpToPage(i + 1);
-                          setShowSideDrawer(null);
-                        }}
-                        className={`py-2 rounded-lg text-xs font-mono border transition ${
-                          currentPage === i + 1
-                            ? 'bg-blue-500 border-blue-500 text-white'
-                            : 'bg-white/5 border-white/5 text-gray-300 hover:bg-white/10'
-                        }`}
-                        style={{
-                          backgroundColor: currentPage === i + 1 ? accentColor : undefined,
-                          borderColor: currentPage === i + 1 ? accentColor : undefined,
-                        }}
-                      >
-                        {i + 1}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {showSideDrawer === 'bookmarks' && (
                   <div className="flex flex-col gap-2">
-                    {bookmarks.map((p) => (
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400 px-1">
+                      Ir para página ({book.totalPages})
+                    </span>
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {book.content.map((_, i) => (
+                        <button
+                          key={i}
+                          onClick={() => {
+                            jumpToPage(i + 1);
+                            setShowSideDrawer(null);
+                          }}
+                          className={`py-2 rounded-xl text-xs font-mono border transition ${
+                            currentPage === i + 1
+                              ? 'text-white border-transparent shadow-sm'
+                              : 'bg-black/[0.04] dark:bg-white/[0.07] border-black/5 dark:border-white/10 text-slate-700 dark:text-gray-200 hover:bg-black/[0.08] dark:hover:bg-white/[0.12]'
+                          }`}
+                          style={{
+                            backgroundColor: currentPage === i + 1 ? accentColor : undefined,
+                          }}
+                        >
+                          {i + 1}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {showSideDrawer === 'bookmarks' && (
+                <div className="flex flex-col gap-2">
+                  {[...bookmarks].sort((a, b) => a - b).map((p) => (
+                    <div
+                      key={p}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-2xl bg-black/[0.04] dark:bg-white/[0.07] hover:bg-black/[0.08] dark:hover:bg-white/[0.12] border border-black/5 dark:border-white/10 transition"
+                    >
                       <button
-                        key={p}
                         onClick={() => {
                           jumpToPage(p);
                           setShowSideDrawer(null);
                         }}
-                        className="flex items-center justify-between p-3 rounded-xl bg-white/5 hover:bg-white/10 text-left border border-white/5 transition group"
+                        className="flex-1 flex items-center gap-2.5 text-left min-w-0"
                       >
-                        <div className="flex items-center gap-2">
-                          <Bookmark className="w-4 h-4 text-amber-400 fill-amber-400" />
-                          <span className="text-xs font-medium text-white">Página {p} marcada</span>
+                        <Bookmark className="w-4 h-4 text-amber-400 fill-amber-400 flex-shrink-0" />
+                        <div className="min-w-0">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-white block">Página {p}</span>
+                          {book.content[p - 1] && (
+                            <span className="text-[11px] text-slate-500 dark:text-gray-400 truncate block">
+                              {book.content[p - 1].trim().slice(0, 48)}
+                            </span>
+                          )}
                         </div>
-                        <ChevronLeft className="w-4 h-4 text-gray-500 transform rotate-180 group-hover:text-white transition" />
                       </button>
-                    ))}
-                    {bookmarks.length === 0 && (
-                      <p className="text-xs text-gray-500 text-center py-6">Nenhuma página adicionada aos marcadores.</p>
-                    )}
-                  </div>
-                )}
+                      <button
+                        onClick={() => setBookmarks((prev) => prev.filter((item) => item !== p))}
+                        className="p-1.5 rounded-xl hover:bg-red-500/15 text-slate-400 hover:text-red-400 transition flex-shrink-0"
+                        title="Remover marcador"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  {bookmarks.length === 0 && (
+                    <div className="text-center py-10 flex flex-col items-center gap-2">
+                      <Bookmark className="w-6 h-6 text-slate-400 dark:text-gray-500 opacity-60" />
+                      <p className="text-xs text-slate-500 dark:text-gray-400">
+                        Nenhuma página adicionada aos marcadores.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5. Typography & Book Appearance floating Liquid Glass panel ("A" button) */}
+      {showTypographyPanel && (
+        <div
+          className="fixed inset-0 z-50 bg-transparent animate-fade-in"
+          onClick={() => setShowTypographyPanel(false)}
+        >
+          <div
+            className="fixed right-3 top-[calc(4.6rem+env(safe-area-inset-top))] w-[min(328px,calc(100vw-24px))] max-h-[calc(100%-6rem-env(safe-area-inset-top))] overflow-y-auto no-scrollbar rounded-3xl liquid-glass border border-black/10 dark:border-white/15 p-5 shadow-2xl flex flex-col gap-5 animate-scale-up"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex justify-between items-center">
+              <h4 className="font-display font-semibold text-base text-slate-900 dark:text-white flex items-center gap-2">
+                <span className="font-serif font-bold text-lg leading-none" style={{ color: accentColor }}>Aa</span>
+                Aparência
+              </h4>
+              <button
+                onClick={() => setShowTypographyPanel(false)}
+                className="p-2 -mr-1 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-slate-500 dark:text-gray-300 transition"
+                aria-label="Fechar"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Cor de fundo do livro */}
+            <div>
+              <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400 block mb-2.5">
+                Cor de fundo do livro
+              </span>
+              <div className="grid grid-cols-4 gap-2">
+                {READER_THEMES.map((t) => {
+                  const selected = readerTheme === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      onClick={() => updateReaderPref('readerTheme', t.id)}
+                      className={`flex flex-col items-center gap-1.5 py-2 px-1 rounded-2xl border transition ${
+                        selected
+                          ? 'bg-black/5 dark:bg-white/10 shadow-sm'
+                          : 'bg-transparent border-transparent hover:bg-black/5 dark:hover:bg-white/5'
+                      }`}
+                      style={selected ? { borderColor: accentColor } : undefined}
+                    >
+                      <span
+                        className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-serif font-bold shadow-inner"
+                        style={{
+                          backgroundColor: t.bg,
+                          color: t.text,
+                          border: `1.5px solid ${selected ? accentColor : t.swatchBorder}`,
+                        }}
+                      >
+                        Aa
+                      </span>
+                      <span className="text-[10px] font-medium text-slate-700 dark:text-gray-200">{t.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            <div className="border-t border-white/5 pt-4">
-              <p className="text-[10px] uppercase font-mono tracking-wider text-gray-500 mb-3 text-left">Zoom da página</p>
-              <div className="flex items-center gap-3">
+            {/* Estilo da fonte */}
+            <div>
+              <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400 block mb-2">
+                Estilo da fonte
+              </span>
+              <div className="grid grid-cols-3 gap-1.5 bg-black/5 dark:bg-white/10 p-1 rounded-2xl border border-black/5 dark:border-white/10">
+                {[
+                  { id: 'sans' as const, label: 'Sans', cls: 'font-sans' },
+                  { id: 'serif' as const, label: 'Serif', cls: 'font-serif' },
+                  { id: 'mono' as const, label: 'Mono', cls: 'font-mono' },
+                ].map((f) => {
+                  const selected = fontFamily === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      onClick={() => updateReaderPref('fontFamily', f.id)}
+                      className={`py-2 rounded-xl text-xs font-semibold transition ${f.cls} ${
+                        selected
+                          ? 'bg-white dark:bg-white/20 text-slate-900 dark:text-white shadow-sm'
+                          : 'text-slate-600 dark:text-gray-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Tamanho da fonte */}
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400">
+                  Tamanho da fonte
+                </span>
+                <span className="text-xs font-mono font-semibold text-slate-900 dark:text-white">
+                  {fontSize}px
+                </span>
+              </div>
+              <div className="flex items-center gap-2.5">
                 <button
-                  onClick={() => setScaleFactor((prev) => Math.max(0.8, prev - 0.1))}
-                  className="px-3 py-1.5 rounded-lg bg-white/5 text-gray-300 hover:bg-white/10 text-xs font-semibold"
+                  onClick={() => updateReaderPref('fontSize', Math.max(13, fontSize - 1))}
+                  className="px-3 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 text-slate-800 dark:text-white text-xs font-semibold transition"
                 >
                   A-
                 </button>
-                <span className="text-xs text-white font-mono flex-1 text-center">{Math.round(scaleFactor * 100)}%</span>
+                <input
+                  type="range"
+                  min={13}
+                  max={26}
+                  step={1}
+                  value={fontSize}
+                  onChange={(e) => updateReaderPref('fontSize', Number(e.target.value))}
+                  className="ios-slider flex-1"
+                  style={{ accentColor }}
+                />
                 <button
-                  onClick={() => setScaleFactor((prev) => Math.min(1.2, prev + 0.1))}
-                  className="px-3 py-1.5 rounded-lg bg-white/5 text-gray-300 hover:bg-white/10 text-xs font-semibold"
+                  onClick={() => updateReaderPref('fontSize', Math.min(26, fontSize + 1))}
+                  className="px-3 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 text-slate-800 dark:text-white text-sm font-semibold transition"
+                >
+                  A+
+                </button>
+              </div>
+            </div>
+
+            {/* Espaçamento entre linhas */}
+            <div>
+              <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400 block mb-2">
+                Espaçamento entre linhas
+              </span>
+              <div className="grid grid-cols-3 gap-1.5 bg-black/5 dark:bg-white/10 p-1 rounded-2xl border border-black/5 dark:border-white/10">
+                {[
+                  { label: 'Compacto', val: 1.35 },
+                  { label: 'Normal', val: 1.6 },
+                  { label: 'Amplo', val: 1.9 },
+                ].map((opt) => {
+                  const selected = Math.abs(lineHeight - opt.val) < 0.05;
+                  return (
+                    <button
+                      key={opt.label}
+                      onClick={() => updateReaderPref('lineHeight', opt.val)}
+                      className={`py-2 rounded-xl text-[11px] font-semibold transition ${
+                        selected
+                          ? 'bg-white dark:bg-white/20 text-slate-900 dark:text-white shadow-sm'
+                          : 'text-slate-600 dark:text-gray-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Margens laterais & Alinhamento */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400 block mb-2">
+                  Margens
+                </span>
+                <div className="grid grid-cols-3 gap-1 bg-black/5 dark:bg-white/10 p-1 rounded-2xl border border-black/5 dark:border-white/10">
+                  {[
+                    { label: 'P', val: 12 },
+                    { label: 'M', val: 18 },
+                    { label: 'G', val: 30 },
+                  ].map((opt) => {
+                    const selected = marginSize === opt.val;
+                    return (
+                      <button
+                        key={opt.label}
+                        onClick={() => updateReaderPref('marginSize', opt.val)}
+                        className={`py-1.5 rounded-xl text-[11px] font-semibold transition ${
+                          selected
+                            ? 'bg-white dark:bg-white/20 text-slate-900 dark:text-white shadow-sm'
+                            : 'text-slate-600 dark:text-gray-300'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400 block mb-2">
+                  Alinhamento
+                </span>
+                <div className="grid grid-cols-3 gap-1 bg-black/5 dark:bg-white/10 p-1 rounded-2xl border border-black/5 dark:border-white/10">
+                  {[
+                    { id: 'left' as const, Icon: AlignLeft, title: 'Esquerda' },
+                    { id: 'justify' as const, Icon: AlignJustify, title: 'Justificado' },
+                    { id: 'center' as const, Icon: AlignCenter, title: 'Centralizado' },
+                  ].map(({ id, Icon, title }) => {
+                    const selected = textAlignment === id;
+                    return (
+                      <button
+                        key={id}
+                        title={title}
+                        onClick={() => updateReaderPref('textAlignment', id)}
+                        className={`py-1.5 rounded-xl flex items-center justify-center transition ${
+                          selected
+                            ? 'bg-white dark:bg-white/20 text-slate-900 dark:text-white shadow-sm'
+                            : 'text-slate-600 dark:text-gray-300'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Zoom da página */}
+            <div className="border-t border-black/10 dark:border-white/10 pt-3.5">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-gray-400">
+                  Zoom da leitura
+                </span>
+                <span className="text-xs font-mono font-semibold text-slate-900 dark:text-white">
+                  {Math.round(scaleFactor * 100)}%
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => updateReaderPref('scaleFactor', Math.max(0.8, Math.round((scaleFactor - 0.1) * 10) / 10))}
+                  className="flex-1 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 text-slate-800 dark:text-white text-xs font-semibold transition"
+                >
+                  A-
+                </button>
+                <button
+                  onClick={() => updateReaderPref('scaleFactor', 1.0)}
+                  className="px-3 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 text-slate-600 dark:text-gray-300 text-[11px] font-medium transition"
+                >
+                  100%
+                </button>
+                <button
+                  onClick={() => updateReaderPref('scaleFactor', Math.min(1.25, Math.round((scaleFactor + 0.1) * 10) / 10))}
+                  className="flex-1 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 text-slate-800 dark:text-white text-xs font-semibold transition"
                 >
                   A+
                 </button>
@@ -1475,10 +1540,171 @@ export default function ReaderView({
         </div>
       )}
 
+      {/* Floating Night / Sleep Timer Liquid Glass panel ("Moon" button) — rendered at root level for true background blur */}
+      {showMoonOptions && (
+        <div
+          className="fixed inset-0 z-50 bg-transparent animate-fade-in"
+          onClick={() => setShowMoonOptions(false)}
+        >
+          <div
+            ref={moonPanelRef}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed right-3 top-[calc(4.6rem+env(safe-area-inset-top))] z-50 w-[min(300px,calc(100vw-24px))] liquid-glass border border-black/10 dark:border-white/15 rounded-3xl shadow-2xl p-4 flex flex-col gap-3 animate-scale-up"
+          >
+            <div className="border-b border-black/10 dark:border-white/10 pb-3">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-xs font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
+                  <Timer className="w-4 h-4 text-amber-400" />
+                  Timer de Leitura
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {sleepTimeLeft !== null && (
+                    <span className="text-[10px] font-mono bg-amber-400/20 text-amber-500 dark:text-amber-300 px-2 py-0.5 rounded-full border border-amber-400/30">
+                      {formatSleepTimer()}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowMoonOptions(false)}
+                    className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-slate-500 dark:text-gray-300 transition"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-gray-300/80 mb-2.5">
+                Defina o tempo para encerrar a leitura e o áudio automaticamente:
+              </p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { label: 'Off', mins: null },
+                  { label: '5 min', mins: 5 },
+                  { label: '10 min', mins: 10 },
+                  { label: '15 min', mins: 15 },
+                  { label: '30 min', mins: 30 },
+                  { label: '60 min', mins: 60 },
+                ].map((opt) => {
+                  const isSelected =
+                    (opt.mins === null && sleepTimeLeft === null) ||
+                    (opt.mins !== null && selectedSleepDuration === opt.mins);
+                  return (
+                    <button
+                      key={opt.label}
+                      onClick={() => audioActions.setSleepTimer(opt.mins)}
+                      className={`py-1.5 px-2 rounded-xl text-xs font-medium transition ${
+                        isSelected
+                          ? 'bg-amber-400 text-black font-bold shadow-md'
+                          : 'bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 text-slate-800 dark:text-gray-200 border border-black/5 dark:border-white/10'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <button
+                onClick={() => {
+                  setShowMoonOptions(false);
+                  setIsBatterySaverActive(true);
+                }}
+                className="w-full flex items-center justify-between p-2.5 rounded-2xl bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 border border-black/5 dark:border-white/10 transition text-left group"
+              >
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 rounded-xl bg-emerald-500/15 text-emerald-500 dark:text-emerald-400 group-hover:bg-emerald-500/25 transition">
+                    <Moon className="w-4 h-4" />
+                  </div>
+                  <div className="flex flex-col">
+                    <span className="text-xs font-semibold text-slate-900 dark:text-white">Modo Economia de Bateria</span>
+                    <span className="text-[10px] text-slate-600 dark:text-gray-300/80">Deixa a tela preta (leitura continua)</span>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-slate-500 dark:text-gray-400" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Audio Options Liquid Glass panel ("MoreVertical" button) — rendered at root level for true background blur */}
+      {showVoiceSelector && (
+        <div
+          className="fixed inset-0 z-50 bg-transparent animate-fade-in"
+          onClick={() => setShowVoiceSelector(false)}
+        >
+          <div
+            ref={voicePanelRef}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed left-3 bottom-[calc(6.2rem+env(safe-area-inset-bottom))] w-[min(288px,calc(100vw-24px))] rounded-3xl liquid-glass border border-black/10 dark:border-white/15 z-50 shadow-2xl p-4 flex flex-col gap-3 animate-scale-up"
+          >
+            <div>
+              <div className="text-[10px] font-mono text-gray-500 dark:text-gray-400 font-bold uppercase tracking-wider mb-2">Velocidade</div>
+              <div className="flex justify-between items-center bg-black/5 dark:bg-white/5 rounded-xl p-1">
+                {[0.75, 1.0, 1.25, 1.5, 2.0].map((s) => (
+                  <button
+                    key={s}
+                    onClick={() => audioActions.setSpeed(s)}
+                    className={`px-2.5 py-1 rounded-lg text-xs transition ${speechSpeed === s ? 'bg-black/15 dark:bg-white/20 text-slate-900 dark:text-white font-bold' : 'text-gray-600 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'}`}
+                  >
+                    {s}x
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div>
+              <div className="flex items-center justify-between text-[10px] font-mono text-gray-500 dark:text-gray-400 font-bold uppercase tracking-wider mb-2">
+                <span>Tom (Pitch)</span>
+                <span className="text-slate-900 dark:text-white">{speechPitch.toFixed(1)}</span>
+              </div>
+              <div className="flex justify-between items-center bg-black/5 dark:bg-white/5 rounded-xl p-1">
+                {[0.8, 0.9, 1.0, 1.1, 1.2].map((p) => (
+                  <button
+                    key={p}
+                    onClick={() => audioActions.setPitch(p)}
+                    className={`px-2.5 py-1 rounded-lg text-xs transition ${Math.abs(speechPitch - p) < 0.05 ? 'bg-black/15 dark:bg-white/20 text-slate-900 dark:text-white font-bold' : 'text-gray-600 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'}`}
+                  >
+                    {p.toFixed(1)}
+                  </button>
+                ))}
+              </div>
+              {effectiveVoiceUri.includes('Antonio') && Math.abs(speechPitch - 1.0) >= 0.05 && (
+                <p className="text-[10px] text-amber-500/90 mt-1.5 leading-snug">
+                  A voz Antônio mantém tom natural para evitar cortes de áudio.
+                </p>
+              )}
+            </div>
+            <div>
+              <div className="text-[10px] font-mono text-gray-500 dark:text-gray-400 font-bold uppercase tracking-wider mb-2">Vozes de Leitura</div>
+              <div className="flex flex-col gap-1">
+                {neuralVoices.map((nv) => {
+                  const uri = `neural:${nv.id}`;
+                  const isSelected = effectiveVoiceUri === uri;
+                  return (
+                    <button
+                      key={uri}
+                      onClick={() => {
+                        audioActions.setVoiceUri(uri);
+                        setShowVoiceSelector(false);
+                      }}
+                      className={`w-full text-left px-3 py-2.5 rounded-xl text-xs transition flex items-center justify-between ${isSelected ? 'text-slate-900 dark:text-white font-medium bg-black/10 dark:bg-white/10' : 'text-gray-600 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5'}`}
+                    >
+                      <span className="truncate">{nv.name}</span>
+                      {isSelected && <Check className="w-3.5 h-3.5 text-slate-900 dark:text-white flex-shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Rename Book Modal */}
       {isRenaming && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-fade-in" onClick={() => setIsRenaming(false)}>
-          <div className="liquid-glass rounded-3xl p-6 w-full max-w-sm border border-white/20 animate-scale-up" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 animate-fade-in" onClick={() => setIsRenaming(false)}>
+          <div className="liquid-glass rounded-3xl p-6 w-full max-w-sm border border-black/10 dark:border-white/20 animate-scale-up" onClick={(e) => e.stopPropagation()}>
             <h3 className="font-display font-semibold text-lg text-white mb-2">Editar Metadados</h3>
             <p className="text-xs text-gray-400 mb-4">Atualize o título e o nome do autor do livro.</p>
 

@@ -14,19 +14,15 @@ import {
   revokeSilentWavUrl,
   saveTtsPosition,
   loadTtsPosition,
-  isCapacitorNative,
-  getCapacitorTTSPlugin,
   NeuralVoiceInfo,
   FALLBACK_NEURAL_VOICES,
-  LOCAL_MALE_VOICE_URI,
-  LOCAL_FEMALE_VOICE_URI,
   DEFAULT_BACKGROUND_VOICE_URI,
   TTS_VOICE_MIGRATION_KEY,
-  isLocalPresetVoiceUri,
-  getLocalPresetGender,
-  isNeuralVoiceUri,
-  extractNeuralVoiceId,
-  findBestLocalVoice,
+  normalizeToEdgeVoiceId,
+  normalizeToEdgeVoiceUri,
+  getEdgeVoiceLabel,
+  applyPronunciationRulesToText,
+  computePronunciationSignature,
   fetchTtsVoicesFromServer,
   fetchTtsAudioBlob,
   TTS_SPEED_KEY,
@@ -34,6 +30,27 @@ import {
   TTS_VOICE_URI_KEY,
   recordTtsStopLog,
 } from '../utils/ttsUtils';
+import {
+  BookAudioStatusState,
+  buildBookMetaId,
+  buildChunkId,
+  deleteAudioForBook,
+  getAllBookAudioMetaForVoice,
+  getAudioChunkBlob,
+  getSavedChunkHashesForBookVoice,
+  hashText,
+  saveAudioChunkBlob,
+  saveBookAudioMeta,
+} from '../utils/audioCacheDb';
+
+export interface BookAudioStatus {
+  status: BookAudioStatusState;
+  voiceId: string;
+  totalChunks: number;
+  savedChunks: number;
+  progress: number;
+  error?: string;
+}
 
 export interface AudioPlayerState {
   activeAudioBook: Book | null;
@@ -47,12 +64,10 @@ export interface AudioPlayerState {
   speechSpeed: number;
   speechPitch: number;
   selectedVoiceUri: string;
-  voices: SpeechSynthesisVoice[];
   neuralVoices: NeuralVoiceInfo[];
-  resolvedMaleVoice: SpeechSynthesisVoice | null;
-  resolvedFemaleVoice: SpeechSynthesisVoice | null;
   sleepTimeLeft: number | null;
   selectedSleepDuration: number | null;
+  bookAudioStatuses: Record<string, BookAudioStatus>;
 }
 
 export interface AudioPlayerActions {
@@ -71,6 +86,9 @@ export interface AudioPlayerActions {
   syncBookMeta: (bookId: string, title: string, author: string) => void;
   syncBookDeleted: (bookId: string) => void;
   syncSettings: (settings: AppSettings) => void;
+  registerLibraryBooks: (books: Book[]) => void;
+  speakBook: (bookId: string, voiceId?: string) => Promise<void>;
+  retryBookAudio: (bookId: string) => void;
   registerPagePersistCallback: (
     cb: ((bookId: string, page: number, progress: number) => void) | null
   ) => void;
@@ -80,7 +98,69 @@ export interface AudioPlayerActions {
 const AudioPlayerStateContext = createContext<AudioPlayerState | null>(null);
 const AudioPlayerActionsContext = createContext<AudioPlayerActions | null>(null);
 
-const MAX_CLIENT_AUDIO_CACHE = 40;
+const MAX_CLIENT_AUDIO_CACHE = 48;
+const GENERATION_CONCURRENCY = 1;
+const GENERATION_PACING_MS = 350;
+const GENERATION_RETRY_DELAYS_MS = [0, 1500, 3500];
+
+interface ChunkTask {
+  chapterIndex: number;
+  sentenceIndex: number;
+  processedText: string;
+  textHash: string;
+  chunkId: string;
+}
+
+function collectBookChunkTasks(
+  book: Book,
+  voiceId: string,
+  pronunciations?: AppSettings['pronunciations']
+): ChunkTask[] {
+  const tasks: ChunkTask[] = [];
+  const pages = Array.isArray(book.content) ? book.content : [];
+  for (let p = 0; p < pages.length; p++) {
+    const chapterIndex = p + 1;
+    const rawPage = pages[p] || '';
+    if (!rawPage.trim()) continue;
+    const sentences = splitTextIntoChunks(rawPage, 200);
+    for (let s = 0; s < sentences.length; s++) {
+      const processedText = applyPronunciationRulesToText(sentences[s], pronunciations);
+      if (!processedText.trim()) continue;
+      tasks.push({
+        chapterIndex,
+        sentenceIndex: s,
+        processedText,
+        textHash: hashText(processedText),
+        chunkId: buildChunkId(book.id, voiceId, chapterIndex, s),
+      });
+    }
+  }
+  return tasks;
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function getIsOnline(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  return navigator.onLine !== false;
+}
 
 export function AudioPlayerProvider({
   children,
@@ -132,43 +212,59 @@ export function AudioPlayerProvider({
 
   const speechVolumeRef = useRef(1.0);
 
-  // Default to Antonio natural male neural voice (free /api/tts MP3 stream with background playback)
+  // Strictly default and normalize to the 3 fixed Microsoft Edge voices (default: Antônio)
   const [selectedVoiceUri, setSelectedVoiceUriState] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem(TTS_VOICE_URI_KEY);
       const migrated = localStorage.getItem(TTS_VOICE_MIGRATION_KEY);
       if (!migrated) {
         localStorage.setItem(TTS_VOICE_MIGRATION_KEY, '1');
-        if (
-          !saved ||
-          saved === LOCAL_MALE_VOICE_URI ||
-          saved === 'neural:pt-BR-FranciscaNeural'
-        ) {
-          localStorage.setItem(TTS_VOICE_URI_KEY, DEFAULT_BACKGROUND_VOICE_URI);
-          return DEFAULT_BACKGROUND_VOICE_URI;
-        }
+        const nextUri = normalizeToEdgeVoiceUri(saved);
+        localStorage.setItem(TTS_VOICE_URI_KEY, nextUri);
+        return nextUri;
       }
-      return saved || DEFAULT_BACKGROUND_VOICE_URI;
+      const normalized = normalizeToEdgeVoiceUri(saved);
+      if (normalized !== saved) {
+        localStorage.setItem(TTS_VOICE_URI_KEY, normalized);
+      }
+      return normalized;
     }
     return DEFAULT_BACKGROUND_VOICE_URI;
   });
   const selectedVoiceUriRef = useRef(selectedVoiceUri);
 
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
-
   const [neuralVoices, setNeuralVoices] = useState<NeuralVoiceInfo[]>(FALLBACK_NEURAL_VOICES);
-  const capacitorVoiceIndexMapRef = useRef<Map<string, number>>(new Map());
 
   const [sleepTimeLeft, setSleepTimeLeft] = useState<number | null>(null);
   const [selectedSleepDuration, setSelectedSleepDuration] = useState<number | null>(null);
 
-  // External settings & persistence callback refs (keeps App.tsx & Library completely free of sentence re-renders)
+  const [bookAudioStatuses, setBookAudioStatuses] = useState<Record<string, BookAudioStatus>>({});
+  const bookAudioStatusesRef = useRef<Record<string, BookAudioStatus>>({});
+  bookAudioStatusesRef.current = bookAudioStatuses;
+
+  // Library books registry & background generation queue refs
+  const libraryBooksRef = useRef<Book[]>([]);
+  const generationQueueRef = useRef<Array<{ bookId: string; voiceId: string }>>([]);
+  const activeGenerationRef = useRef<{
+    bookId: string;
+    voiceId: string;
+    controller: AbortController;
+    promise: Promise<void>;
+  } | null>(null);
+  const isProcessingQueueRef = useRef(false);
+  const lastPronunciationSigRef = useRef<string>(
+    computePronunciationSignature(initialSettings?.pronunciations)
+  );
+  const bookPronunciationSigRef = useRef<Map<string, string>>(new Map());
+  const statusFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingStatusUpdatesRef = useRef<Map<string, BookAudioStatus | null>>(new Map());
+
+  // External settings & persistence callback refs
   const settingsRef = useRef<AppSettings | undefined>(initialSettings);
   const onPagePersistRef = useRef<((bookId: string, page: number, progress: number) => void) | null>(null);
   const lastPersistedPageRef = useRef<{ bookId: string; page: number } | null>(null);
 
-  // Audio element & chunk cache refs (silentWavUrl created inside useEffect to stay StrictMode-safe!)
+  // Audio element & chunk cache refs
   const silentWavUrlRef = useRef<string>('');
   const [silentWavUrl, setSilentWavUrl] = useState<string>('');
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -184,21 +280,13 @@ export function AudioPlayerProvider({
   const chunkExpectedMsRef = useRef<number>(18000);
   const lastEndedGuardRef = useRef<string>('');
   const chunkRetryRef = useRef<{ key: string; attempts: number }>({ key: '', attempts: 0 });
-  const consecutiveSkipRef = useRef<number>(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPrefetchCheckKeyRef = useRef<string>('');
   const audioBlobCacheRef = useRef<Map<string, string>>(new Map());
   const audioInFlightRef = useRef<Map<string, Promise<string>>>(new Map());
   const neuralChunkPositionRef = useRef<{ page: number; index: number } | null>(null);
-  const isMountedRef = useRef<boolean>(true);
-
-  // Web Speech API GC-retention & watchdog refs
-  const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const playbackSessionIdRef = useRef<number>(0);
-  const speakDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const utteranceStartedAtRef = useRef<number>(0);
-  const utteranceMaxDurationMsRef = useRef<number>(15000);
-  const localWatchdogRetriesRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
   const wakeLockRef = useRef<any>(null);
 
   // Sync refs
@@ -206,18 +294,68 @@ export function AudioPlayerProvider({
   speechSpeedRef.current = speechSpeed;
   speechPitchRef.current = speechPitch;
   selectedVoiceUriRef.current = selectedVoiceUri;
-  voicesRef.current = voices;
-
-  // Derived realistic local pt-BR male & female system voices
-  const resolvedMaleVoice = useMemo(() => findBestLocalVoice(voices, 'male'), [voices]);
-  const resolvedFemaleVoice = useMemo(() => findBestLocalVoice(voices, 'female'), [voices]);
 
   const progress = useMemo(() => {
     if (!activeAudioBook) return 0;
     return Math.round(((currentPage - 1) / (activeAudioBook.totalPages - 1 || 1)) * 100);
   }, [activeAudioBook, currentPage]);
 
-  // Create & revoke silent WAV URL cleanly per mount (prevents React StrictMode revoked-blob bug!)
+  const flushPendingStatusUpdates = useCallback(() => {
+    if (statusFlushTimerRef.current) {
+      clearTimeout(statusFlushTimerRef.current);
+      statusFlushTimerRef.current = null;
+    }
+    const pending = pendingStatusUpdatesRef.current;
+    if (pending.size === 0 || !isMountedRef.current) return;
+    const entries: Array<[string, BookAudioStatus | null]> = [];
+    pending.forEach((status, bookId) => {
+      entries.push([bookId, status]);
+    });
+    pending.clear();
+    setBookAudioStatuses((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [bookId, status] of entries) {
+        if (status === null) {
+          if (bookId in next) {
+            delete next[bookId];
+            changed = true;
+          }
+        } else {
+          const cur = next[bookId];
+          if (
+            !cur ||
+            cur.status !== status.status ||
+            cur.voiceId !== status.voiceId ||
+            cur.totalChunks !== status.totalChunks ||
+            cur.savedChunks !== status.savedChunks ||
+            cur.progress !== status.progress ||
+            cur.error !== status.error
+          ) {
+            next[bookId] = status;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const scheduleBookStatusUpdate = useCallback(
+    (bookId: string, status: BookAudioStatus | null, immediate = false) => {
+      pendingStatusUpdatesRef.current.set(bookId, status);
+      if (immediate) {
+        flushPendingStatusUpdates();
+        return;
+      }
+      if (!statusFlushTimerRef.current) {
+        statusFlushTimerRef.current = setTimeout(flushPendingStatusUpdates, 220);
+      }
+    },
+    [flushPendingStatusUpdates]
+  );
+
+  // Create & revoke silent WAV URL cleanly per mount (StrictMode-safe)
   useEffect(() => {
     isMountedRef.current = true;
     const wavUrl = createSilentWavBlobUrl(2);
@@ -227,6 +365,13 @@ export function AudioPlayerProvider({
     return () => {
       isMountedRef.current = false;
       shouldBePlayingRef.current = false;
+      activeGenerationRef.current?.controller.abort();
+      activeGenerationRef.current = null;
+      generationQueueRef.current = [];
+      if (statusFlushTimerRef.current) {
+        clearTimeout(statusFlushTimerRef.current);
+        statusFlushTimerRef.current = null;
+      }
       revokeSilentWavUrl(wavUrl);
       if (silentWavUrlRef.current === wavUrl) {
         silentWavUrlRef.current = '';
@@ -240,22 +385,16 @@ export function AudioPlayerProvider({
       });
       audioBlobCacheRef.current.clear();
       audioInFlightRef.current.clear();
-      if (speakDelayTimerRef.current) {
-        clearTimeout(speakDelayTimerRef.current);
-      }
       if (swapGuardTimerRef.current) {
         clearTimeout(swapGuardTimerRef.current);
       }
       if (retryTimerRef.current) {
         clearTimeout(retryTimerRef.current);
       }
-      if (typeof window !== 'undefined' && window.speechSynthesis) {
-        window.speechSynthesis.cancel();
-      }
     };
   }, []);
 
-  // Load curated Neural voices list (only used when user explicitly chooses a neural:* voice)
+  // Load curated 3 Edge TTS voices from server (strictly Antônio, Francisca, Thalita)
   useEffect(() => {
     let active = true;
     fetchTtsVoicesFromServer().then((list) => {
@@ -265,87 +404,6 @@ export function AudioPlayerProvider({
     });
     return () => {
       active = false;
-    };
-  }, []);
-
-  // Load local system / Capacitor voices
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    let isMounted = true;
-
-    const applyLoadedVoices = (allVoices: SpeechSynthesisVoice[]) => {
-      if (!isMounted || !allVoices || allVoices.length === 0) return;
-      voicesRef.current = allVoices;
-      setVoices(allVoices);
-    };
-
-    const loadVoices = async () => {
-      const capPlugin = isCapacitorNative() ? getCapacitorTTSPlugin() : null;
-      if (capPlugin && capPlugin.getSupportedVoices) {
-        try {
-          const res = await capPlugin.getSupportedVoices();
-          if (res?.voices && res.voices.length > 0) {
-            const indexMap = new Map<string, number>();
-            const mappedVoices = res.voices.map((v, idx) => {
-              const uri = v.voiceURI || `${v.name}-${v.lang}-${idx}`;
-              indexMap.set(uri, idx);
-              return {
-                voiceURI: uri,
-                name: v.name,
-                lang: v.lang,
-                localService: v.localService ?? true,
-                default: v.default ?? false,
-              } as SpeechSynthesisVoice;
-            });
-            capacitorVoiceIndexMapRef.current = indexMap;
-            applyLoadedVoices(mappedVoices);
-            return;
-          }
-        } catch (err) {
-          console.warn('[Capacitor TTS] getSupportedVoices failed:', err);
-        }
-      }
-
-      if (window.speechSynthesis) {
-        const allVoices = window.speechSynthesis.getVoices();
-        if (allVoices && allVoices.length > 0) {
-          applyLoadedVoices(allVoices);
-        }
-      }
-    };
-
-    loadVoices();
-
-    const handleVoicesChanged = () => {
-      loadVoices();
-    };
-
-    if (window.speechSynthesis) {
-      window.speechSynthesis.addEventListener?.('voiceschanged', handleVoicesChanged);
-      if (window.speechSynthesis.onvoiceschanged !== undefined) {
-        window.speechSynthesis.onvoiceschanged = handleVoicesChanged;
-      }
-    }
-
-    const intervalId = setInterval(() => {
-      if (window.speechSynthesis) {
-        const allVoices = window.speechSynthesis.getVoices();
-        if (allVoices && allVoices.length > 0) {
-          applyLoadedVoices(allVoices);
-          clearInterval(intervalId);
-        }
-      }
-    }, 500);
-
-    return () => {
-      isMounted = false;
-      if (window.speechSynthesis) {
-        window.speechSynthesis.removeEventListener?.('voiceschanged', handleVoicesChanged);
-        if (window.speechSynthesis.onvoiceschanged === handleVoicesChanged) {
-          window.speechSynthesis.onvoiceschanged = null;
-        }
-      }
-      clearInterval(intervalId);
     };
   }, []);
 
@@ -395,20 +453,7 @@ export function AudioPlayerProvider({
   }, [isPlaying]);
 
   const applyPronunciationRules = (text: string): string => {
-    let processed = text;
-    const rules = settingsRef.current?.pronunciations || [];
-    for (const rule of rules) {
-      if (rule.original && rule.replaced) {
-        try {
-          const escaped = rule.original.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-          const regex = new RegExp(`\\b${escaped}\\b`, 'gi');
-          processed = processed.replace(regex, rule.replaced);
-        } catch {
-          processed = processed.split(rule.original).join(rule.replaced);
-        }
-      }
-    }
-    return processed;
+    return applyPronunciationRulesToText(text, settingsRef.current?.pronunciations);
   };
 
   const notifyPageChangedIfNeeded = (book: Book, page: number) => {
@@ -419,38 +464,14 @@ export function AudioPlayerProvider({
     onPagePersistRef.current?.(book.id, page, calcProgress);
   };
 
-  const resolveSystemVoiceForUri = (uri: string): SpeechSynthesisVoice | null => {
-    const available =
-      voicesRef.current.length > 0
-        ? voicesRef.current
-        : typeof window !== 'undefined' && window.speechSynthesis
-          ? window.speechSynthesis.getVoices()
-          : [];
-
-    if (available.length === 0) return null;
-
-    if (isLocalPresetVoiceUri(uri)) {
-      const gender = getLocalPresetGender(uri) || 'male';
-      return findBestLocalVoice(available, gender);
-    }
-
-    if (!isNeuralVoiceUri(uri)) {
-      return (
-        available.find((v) => v.voiceURI === uri) ||
-        findBestLocalVoice(available, 'male')
-      );
-    }
-
-    if (isNeuralVoiceUri(uri)) {
-      return null;
-    }
-
-    return null;
-  };
-
-  // Client-side LRU cache for optional neural MP3 blobs
-  const getChunkCacheKey = (voiceId: string, pitchVal: number, processedText: string) =>
-    `${voiceId}|${pitchVal.toFixed(2)}|${processedText}`;
+  // In-memory LRU cache keyed strictly by (bookId, voiceId, chapterIndex, sentenceIndex, textHash)
+  const getChunkCacheKey = (
+    bookId: string,
+    voiceId: string,
+    chapterIndex: number,
+    sentenceIndex: number,
+    textHash: string
+  ) => `${bookId}|${voiceId}|${chapterIndex}|${sentenceIndex}|${textHash}`;
 
   const storeAudioBlobUrl = (key: string, url: string) => {
     const cache = audioBlobCacheRef.current;
@@ -473,13 +494,73 @@ export function AudioPlayerProvider({
     cache.set(key, url);
   };
 
+  const evictBookFromMemoryCache = (bookId: string) => {
+    const prefix = `${bookId}|`;
+    const cache = audioBlobCacheRef.current;
+    const keysToDelete: string[] = [];
+    cache.forEach((_url, key) => {
+      if (key.startsWith(prefix)) keysToDelete.push(key);
+    });
+    for (const key of keysToDelete) {
+      const url = cache.get(key);
+      cache.delete(key);
+      if (url && ttsAudioRef.current?.src !== url) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  };
+
+  const evictAudioBlobFromCache = (
+    bookId: string,
+    voiceId: string,
+    chapterIndex: number,
+    sentenceIndex: number,
+    textHash: string
+  ) => {
+    const key = getChunkCacheKey(bookId, voiceId, chapterIndex, sentenceIndex, textHash);
+    const existingUrl = audioBlobCacheRef.current.get(key);
+    if (existingUrl) {
+      audioBlobCacheRef.current.delete(key);
+      if (ttsAudioRef.current?.src !== existingUrl) {
+        try {
+          URL.revokeObjectURL(existingUrl);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+  };
+
+  /**
+   * Resolves MP3 Object URL for a specific sentence:
+   * 1. In-memory LRU cache
+   * 2. Persistent IndexedDB cache (works offline!)
+   * 3. Server POST /api/tts (strictly requested Edge voice, saved to IndexedDB)
+   */
   const getOrFetchChunkAudioUrl = (
+    bookId: string,
+    chapterIndex: number,
+    sentenceIndex: number,
     rawText: string,
     voiceId: string,
-    pitchVal: number
+    priority: 'live' | 'prefetch' = 'live'
   ): Promise<string> => {
+    const safeVoiceId = normalizeToEdgeVoiceId(voiceId);
+    const rawPitch = Number.isFinite(speechPitchRef.current) ? speechPitchRef.current : 1.0;
+    const effectivePitch =
+      safeVoiceId === 'pt-BR-AntonioNeural' ? 1.0 : Math.min(2.0, Math.max(0.5, rawPitch));
     const processed = applyPronunciationRules(rawText);
-    const key = getChunkCacheKey(voiceId, pitchVal, processed);
+    const baseHash = hashText(processed);
+    const textHash =
+      Math.abs(effectivePitch - 1.0) >= 0.05
+        ? `${baseHash}_p${Math.round(effectivePitch * 10)}`
+        : baseHash;
+    const key = getChunkCacheKey(bookId, safeVoiceId, chapterIndex, sentenceIndex, textHash);
+
     const cached = audioBlobCacheRef.current.get(key);
     if (cached) return Promise.resolve(cached);
 
@@ -488,7 +569,51 @@ export function AudioPlayerProvider({
 
     const promise = (async () => {
       try {
-        const blob = await fetchTtsAudioBlob(processed, voiceId, pitchVal);
+        // 1. Check IndexedDB offline cache first
+        const storedBlob = await getAudioChunkBlob(
+          bookId,
+          safeVoiceId,
+          chapterIndex,
+          sentenceIndex,
+          textHash
+        );
+        if (storedBlob) {
+          const blobUrl = URL.createObjectURL(storedBlob);
+          if (!isMountedRef.current) {
+            try {
+              URL.revokeObjectURL(blobUrl);
+            } catch {
+              // Ignore
+            }
+            return blobUrl;
+          }
+          storeAudioBlobUrl(key, blobUrl);
+          return blobUrl;
+        }
+
+        // 2. If offline and not cached, fail honestly without substituting any voice
+        if (!getIsOnline()) {
+          throw new Error(
+            `Áudio offline ainda não disponível para esta frase com ${getEdgeVoiceLabel(safeVoiceId)}.`
+          );
+        }
+
+        // 3. Fetch real MP3 from /api/tts and persist in IndexedDB
+        const blob = await fetchTtsAudioBlob(
+          processed,
+          safeVoiceId,
+          effectivePitch,
+          undefined,
+          21000,
+          1.0,
+          priority
+        );
+        try {
+          await saveAudioChunkBlob(bookId, safeVoiceId, chapterIndex, sentenceIndex, textHash, blob);
+        } catch {
+          // Non-fatal IndexedDB save error during live playback
+        }
+
         const blobUrl = URL.createObjectURL(blob);
         if (!isMountedRef.current) {
           try {
@@ -509,28 +634,12 @@ export function AudioPlayerProvider({
     return promise;
   };
 
-  const evictAudioBlobFromCache = (voiceId: string, pitchVal: number, processedText: string) => {
-    const key = getChunkCacheKey(voiceId, pitchVal, processedText);
-    const existingUrl = audioBlobCacheRef.current.get(key);
-    if (existingUrl) {
-      audioBlobCacheRef.current.delete(key);
-      if (ttsAudioRef.current?.src !== existingUrl) {
-        try {
-          URL.revokeObjectURL(existingUrl);
-        } catch {
-          // Ignore
-        }
-      }
-    }
-  };
-
   const prefetchUpcomingChunks = (
     book: Book,
     startPage: number,
     startIndex: number,
     voiceId: string,
-    pitchVal: number,
-    count = 6
+    count = 2
   ) => {
     let p = startPage;
     let idx = startIndex;
@@ -541,7 +650,7 @@ export function AudioPlayerProvider({
       if (idx < pageChunks.length) {
         const chunkText = pageChunks[idx];
         if (chunkText && chunkText.trim()) {
-          getOrFetchChunkAudioUrl(chunkText, voiceId, pitchVal).catch(() => {});
+          getOrFetchChunkAudioUrl(book.id, p, idx, chunkText, voiceId, 'prefetch').catch(() => {});
           queued += 1;
         }
         idx += 1;
@@ -551,6 +660,493 @@ export function AudioPlayerProvider({
       }
     }
   };
+
+  /**
+   * Generates & stores complete MP3 audio in IndexedDB for all chapters and sentences
+   * of a library book using strictly the requested Microsoft Edge TTS voice.
+   */
+  const runSpeakBookInternal = useCallback(
+    async (bookId: string, requestedVoiceId?: string): Promise<void> => {
+      const voiceId = normalizeToEdgeVoiceId(requestedVoiceId || selectedVoiceUriRef.current);
+      const voiceLabel = getEdgeVoiceLabel(voiceId);
+      const book = libraryBooksRef.current.find((b) => b.id === bookId);
+
+      // Never generate audio for non-library books or books still being translated
+      if (!book || book.isTranslating) {
+        return;
+      }
+
+      // If exact same (bookId, voiceId) is already running, reuse it
+      const existing = activeGenerationRef.current;
+      if (existing && existing.bookId === bookId && existing.voiceId === voiceId) {
+        return existing.promise;
+      }
+
+      // Abort any different running job before starting this one (keeps already-saved cache!)
+      if (existing) {
+        existing.controller.abort();
+      }
+
+      const controller = new AbortController();
+      const { signal } = controller;
+
+      const promise = (async () => {
+        const pronunciationSig = computePronunciationSignature(settingsRef.current?.pronunciations);
+        const tasks = collectBookChunkTasks(book, voiceId, settingsRef.current?.pronunciations);
+        const totalChunks = tasks.length;
+
+        if (totalChunks === 0) {
+          scheduleBookStatusUpdate(
+            bookId,
+            {
+              status: 'idle',
+              voiceId,
+              totalChunks: 0,
+              savedChunks: 0,
+              progress: 0,
+            },
+            true
+          );
+          return;
+        }
+
+        const savedMap = await getSavedChunkHashesForBookVoice(bookId, voiceId);
+        if (signal.aborted || !isMountedRef.current) return;
+
+        const pending: ChunkTask[] = [];
+        let savedCount = 0;
+        for (const task of tasks) {
+          if (savedMap.get(task.chunkId) === task.textHash) {
+            savedCount += 1;
+          } else {
+            pending.push(task);
+          }
+        }
+
+        // Everything across all chapters is genuinely cached with matching text hashes!
+        if (pending.length === 0) {
+          bookPronunciationSigRef.current.set(buildBookMetaId(bookId, voiceId), pronunciationSig);
+          const readyMeta = {
+            id: buildBookMetaId(bookId, voiceId),
+            bookId,
+            voiceId,
+            totalChunks,
+            savedChunks: savedCount,
+            status: 'ready' as const,
+            updatedAt: Date.now(),
+            pronunciationSig,
+          };
+          await saveBookAudioMeta(readyMeta);
+          if (!signal.aborted && normalizeToEdgeVoiceId(selectedVoiceUriRef.current) === voiceId) {
+            scheduleBookStatusUpdate(
+              bookId,
+              {
+                status: 'ready',
+                voiceId,
+                totalChunks,
+                savedChunks: savedCount,
+                progress: 100,
+              },
+              true
+            );
+          }
+          return;
+        }
+
+        // Cannot fetch missing chunks while offline
+        if (!getIsOnline()) {
+          const pct = Math.min(99, Math.round((savedCount / totalChunks) * 100));
+          const errText = `Sem conexão para gerar o áudio com ${voiceLabel}.`;
+          await saveBookAudioMeta({
+            id: buildBookMetaId(bookId, voiceId),
+            bookId,
+            voiceId,
+            totalChunks,
+            savedChunks: savedCount,
+            status: 'error',
+            error: errText,
+            updatedAt: Date.now(),
+            pronunciationSig,
+          });
+          if (!signal.aborted && normalizeToEdgeVoiceId(selectedVoiceUriRef.current) === voiceId) {
+            scheduleBookStatusUpdate(
+              bookId,
+              {
+                status: 'error',
+                voiceId,
+                totalChunks,
+                savedChunks: savedCount,
+                progress: pct,
+                error: errText,
+              },
+              true
+            );
+          }
+          return;
+        }
+
+        const initialPct = Math.min(99, Math.round((savedCount / totalChunks) * 100));
+        await saveBookAudioMeta({
+          id: buildBookMetaId(bookId, voiceId),
+          bookId,
+          voiceId,
+          totalChunks,
+          savedChunks: savedCount,
+          status: 'generating',
+          updatedAt: Date.now(),
+          pronunciationSig,
+        });
+        if (normalizeToEdgeVoiceId(selectedVoiceUriRef.current) === voiceId) {
+          scheduleBookStatusUpdate(
+            bookId,
+            {
+              status: 'generating',
+              voiceId,
+              totalChunks,
+              savedChunks: savedCount,
+              progress: initialPct,
+            },
+            true
+          );
+        }
+
+        let cursor = 0;
+        let failedCount = 0;
+        let lastErrorMessage = '';
+        let abortedForOffline = false;
+
+        const worker = async () => {
+          while (!signal.aborted && isMountedRef.current) {
+            const idx = cursor;
+            if (idx >= pending.length) return;
+            cursor += 1;
+            const task = pending[idx];
+
+            // Yield to live playback fetch so the user never waits behind background caching
+            while (
+              isFetchingCurrentChunkRef.current &&
+              !signal.aborted &&
+              isMountedRef.current
+            ) {
+              await sleepWithAbort(400, signal);
+            }
+            if (signal.aborted || !isMountedRef.current) return;
+
+            // Skip if another flow (e.g. live playback) already saved this exact chunk
+            const existingBlob = await getAudioChunkBlob(
+              bookId,
+              voiceId,
+              task.chapterIndex,
+              task.sentenceIndex,
+              task.textHash
+            );
+            if (existingBlob) {
+              savedCount += 1;
+              if (normalizeToEdgeVoiceId(selectedVoiceUriRef.current) === voiceId) {
+                scheduleBookStatusUpdate(bookId, {
+                  status: 'generating',
+                  voiceId,
+                  totalChunks,
+                  savedChunks: savedCount,
+                  progress: Math.min(99, Math.round((savedCount / totalChunks) * 100)),
+                });
+              }
+              continue;
+            }
+
+            if (GENERATION_PACING_MS > 0) {
+              await sleepWithAbort(GENERATION_PACING_MS, signal);
+            }
+
+            let succeeded = false;
+            for (let attempt = 0; attempt < GENERATION_RETRY_DELAYS_MS.length; attempt++) {
+              if (signal.aborted || !isMountedRef.current) return;
+              if (!getIsOnline()) {
+                abortedForOffline = true;
+                lastErrorMessage = `Sem conexão durante a geração com ${voiceLabel}.`;
+                return;
+              }
+              try {
+                if (GENERATION_RETRY_DELAYS_MS[attempt] > 0) {
+                  await sleepWithAbort(GENERATION_RETRY_DELAYS_MS[attempt], signal);
+                }
+                const blob = await fetchTtsAudioBlob(
+                  task.processedText,
+                  voiceId,
+                  1.0,
+                  signal,
+                  22000,
+                  1.0,
+                  'prefetch'
+                );
+                if (signal.aborted || !isMountedRef.current) return;
+                await saveAudioChunkBlob(
+                  bookId,
+                  voiceId,
+                  task.chapterIndex,
+                  task.sentenceIndex,
+                  task.textHash,
+                  blob
+                );
+                succeeded = true;
+                savedCount += 1;
+                if (normalizeToEdgeVoiceId(selectedVoiceUriRef.current) === voiceId) {
+                  scheduleBookStatusUpdate(bookId, {
+                    status: 'generating',
+                    voiceId,
+                    totalChunks,
+                    savedChunks: savedCount,
+                    progress: Math.min(99, Math.round((savedCount / totalChunks) * 100)),
+                  });
+                }
+                break;
+              } catch (err: any) {
+                if (signal.aborted || err?.name === 'AbortError') return;
+                lastErrorMessage =
+                  typeof err?.message === 'string' && err.message.trim()
+                    ? err.message
+                    : `Falha ao gerar áudio com ${voiceLabel}.`;
+              }
+            }
+
+            if (!succeeded && !signal.aborted) {
+              failedCount += 1;
+            }
+          }
+        };
+
+        const workers: Promise<void>[] = [];
+        const workerCount = Math.min(GENERATION_CONCURRENCY, pending.length);
+        for (let i = 0; i < workerCount; i++) {
+          workers.push(worker());
+        }
+        await Promise.all(workers);
+
+        if (signal.aborted || !isMountedRef.current) return;
+
+        // Verify book was not deleted mid-generation
+        if (!libraryBooksRef.current.some((b) => b.id === bookId)) return;
+
+        if (failedCount === 0 && !abortedForOffline && savedCount >= totalChunks) {
+          bookPronunciationSigRef.current.set(buildBookMetaId(bookId, voiceId), pronunciationSig);
+          await saveBookAudioMeta({
+            id: buildBookMetaId(bookId, voiceId),
+            bookId,
+            voiceId,
+            totalChunks,
+            savedChunks: savedCount,
+            status: 'ready',
+            updatedAt: Date.now(),
+            pronunciationSig,
+          });
+          if (normalizeToEdgeVoiceId(selectedVoiceUriRef.current) === voiceId) {
+            scheduleBookStatusUpdate(
+              bookId,
+              {
+                status: 'ready',
+                voiceId,
+                totalChunks,
+                savedChunks: savedCount,
+                progress: 100,
+              },
+              true
+            );
+          }
+        } else {
+          const finalError = abortedForOffline
+            ? lastErrorMessage || `Sem conexão durante a geração com ${voiceLabel}.`
+            : lastErrorMessage ||
+              `Falha ao gerar ${failedCount} trecho(s) com ${voiceLabel}. Tente novamente.`;
+          const pct = Math.min(99, Math.round((savedCount / totalChunks) * 100));
+          await saveBookAudioMeta({
+            id: buildBookMetaId(bookId, voiceId),
+            bookId,
+            voiceId,
+            totalChunks,
+            savedChunks: savedCount,
+            status: 'error',
+            error: finalError,
+            updatedAt: Date.now(),
+            pronunciationSig,
+          });
+          if (normalizeToEdgeVoiceId(selectedVoiceUriRef.current) === voiceId) {
+            scheduleBookStatusUpdate(
+              bookId,
+              {
+                status: 'error',
+                voiceId,
+                totalChunks,
+                savedChunks: savedCount,
+                progress: pct,
+                error: finalError,
+              },
+              true
+            );
+          }
+        }
+      })();
+
+      activeGenerationRef.current = { bookId, voiceId, controller, promise };
+      try {
+        await promise;
+      } finally {
+        if (activeGenerationRef.current?.controller === controller) {
+          activeGenerationRef.current = null;
+        }
+      }
+    },
+    [scheduleBookStatusUpdate]
+  );
+
+  const drainGenerationQueue = useCallback(async () => {
+    if (isProcessingQueueRef.current || !isMountedRef.current) return;
+    isProcessingQueueRef.current = true;
+    try {
+      while (generationQueueRef.current.length > 0 && isMountedRef.current) {
+        const next = generationQueueRef.current.shift();
+        if (!next) continue;
+        // Skip stale queued jobs if user switched voice
+        if (next.voiceId !== normalizeToEdgeVoiceId(selectedVoiceUriRef.current)) {
+          continue;
+        }
+        const book = libraryBooksRef.current.find((b) => b.id === next.bookId);
+        if (!book || book.isTranslating) continue;
+        await runSpeakBookInternal(next.bookId, next.voiceId);
+      }
+    } finally {
+      isProcessingQueueRef.current = false;
+    }
+  }, [runSpeakBookInternal]);
+
+  const enqueueBookGeneration = useCallback(
+    (bookId: string, voiceId?: string, prioritize = false) => {
+      const targetVoiceId = normalizeToEdgeVoiceId(voiceId || selectedVoiceUriRef.current);
+      const active = activeGenerationRef.current;
+      if (active && active.bookId === bookId && active.voiceId === targetVoiceId) {
+        return;
+      }
+      const alreadyQueued = generationQueueRef.current.some(
+        (item) => item.bookId === bookId && item.voiceId === targetVoiceId
+      );
+      if (alreadyQueued) {
+        if (prioritize) {
+          generationQueueRef.current = [
+            { bookId, voiceId: targetVoiceId },
+            ...generationQueueRef.current.filter(
+              (item) => !(item.bookId === bookId && item.voiceId === targetVoiceId)
+            ),
+          ];
+        }
+        return;
+      }
+      if (prioritize) {
+        generationQueueRef.current.unshift({ bookId, voiceId: targetVoiceId });
+      } else {
+        generationQueueRef.current.push({ bookId, voiceId: targetVoiceId });
+      }
+      void drainGenerationQueue();
+    },
+    [drainGenerationQueue]
+  );
+
+  const syncLibraryStatusesAndQueue = useCallback(
+    async (books: Book[], voiceId: string, forceRecheck = false) => {
+      const safeVoiceId = normalizeToEdgeVoiceId(voiceId);
+      const pronunciationSig = computePronunciationSignature(settingsRef.current?.pronunciations);
+
+      // Clean out statuses for deleted/non-library books
+      const bookIdSet = new Set(books.map((b) => b.id));
+      for (const existingId of Object.keys(bookAudioStatusesRef.current)) {
+        if (!bookIdSet.has(existingId)) {
+          scheduleBookStatusUpdate(existingId, null);
+        }
+      }
+
+      const storedMetas = await getAllBookAudioMetaForVoice(safeVoiceId);
+      if (!isMountedRef.current || normalizeToEdgeVoiceId(selectedVoiceUriRef.current) !== safeVoiceId) {
+        return;
+      }
+      const metaByBookId = new Map<string, (typeof storedMetas)[number]>();
+      for (const meta of storedMetas) {
+        metaByBookId.set(meta.bookId, meta);
+        bookPronunciationSigRef.current.set(meta.id, meta.pronunciationSig);
+      }
+
+      for (const book of books) {
+        if (book.isTranslating) {
+          continue;
+        }
+        const meta = metaByBookId.get(book.id);
+        const totalEst = collectBookChunkTasks(book, safeVoiceId, settingsRef.current?.pronunciations).length;
+        if (totalEst === 0) {
+          scheduleBookStatusUpdate(book.id, {
+            status: 'idle',
+            voiceId: safeVoiceId,
+            totalChunks: 0,
+            savedChunks: 0,
+            progress: 0,
+          });
+          continue;
+        }
+
+        const isVerifiedReady =
+          meta &&
+          meta.status === 'ready' &&
+          meta.totalChunks === totalEst &&
+          meta.savedChunks >= totalEst &&
+          meta.pronunciationSig === pronunciationSig &&
+          !forceRecheck;
+
+        if (isVerifiedReady) {
+          scheduleBookStatusUpdate(book.id, {
+            status: 'ready',
+            voiceId: safeVoiceId,
+            totalChunks: meta.totalChunks,
+            savedChunks: meta.savedChunks,
+            progress: 100,
+          });
+        } else {
+          if (meta && meta.savedChunks > 0 && meta.totalChunks === totalEst) {
+            scheduleBookStatusUpdate(book.id, {
+              status: meta.status === 'error' ? 'error' : 'generating',
+              voiceId: safeVoiceId,
+              totalChunks: totalEst,
+              savedChunks: Math.min(meta.savedChunks, totalEst),
+              progress: Math.min(99, Math.round((meta.savedChunks / totalEst) * 100)),
+              error: meta.status === 'error' ? meta.error : undefined,
+            });
+          }
+        }
+      }
+      flushPendingStatusUpdates();
+    },
+    [enqueueBookGeneration, flushPendingStatusUpdates, scheduleBookStatusUpdate]
+  );
+
+  const handleRegisterLibraryBooks = useCallback(
+    (books: Book[]) => {
+      libraryBooksRef.current = books;
+      const currentVoiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+      void syncLibraryStatusesAndQueue(books, currentVoiceId, false);
+    },
+    [syncLibraryStatusesAndQueue]
+  );
+
+  const handleSpeakBook = useCallback(
+    async (bookId: string, voiceId?: string): Promise<void> => {
+      const targetVoiceId = normalizeToEdgeVoiceId(voiceId || selectedVoiceUriRef.current);
+      await runSpeakBookInternal(bookId, targetVoiceId);
+    },
+    [runSpeakBookInternal]
+  );
+
+  const handleRetryBookAudio = useCallback(
+    (bookId: string) => {
+      const targetVoiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+      enqueueBookGeneration(bookId, targetVoiceId, true);
+    },
+    [enqueueBookGeneration]
+  );
 
   const startSilentAudioKeepAlive = () => {
     try {
@@ -624,27 +1220,19 @@ export function AudioPlayerProvider({
     }
   };
 
-  const cancelActiveSpeech = () => {
-    playbackSessionIdRef.current += 1;
-    if (speakDelayTimerRef.current) {
-      clearTimeout(speakDelayTimerRef.current);
-      speakDelayTimerRef.current = null;
-    }
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-
-    const capPlugin = isCapacitorNative() ? getCapacitorTTSPlugin() : null;
-    if (capPlugin) {
-      capPlugin.stop().catch(() => {});
-    }
-
-    if (typeof window !== 'undefined' && window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-    }
-    if (activeUtteranceRef.current) {
-      activeUtteranceRef.current = null;
+  const failPlaybackWithVoiceError = (voiceId: string, reason: string) => {
+    const voiceLabel = getEdgeVoiceLabel(voiceId);
+    const cleanReason =
+      reason && !/^fetch_failed$/i.test(reason)
+        ? reason
+        : `Não foi possível reproduzir o áudio com ${voiceLabel}. Verifique sua conexão e tente novamente.`;
+    setTtsErrorMessage(cleanReason);
+    shouldBePlayingRef.current = false;
+    setIsPlaying(false);
+    setIsTtsConnecting(false);
+    stopTtsAudioElement();
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.playbackState = 'paused';
     }
   };
 
@@ -652,17 +1240,13 @@ export function AudioPlayerProvider({
     page: number,
     index: number,
     overrideVoiceUri?: string,
-    interrupt = true
+    _interrupt = true
   ) => {
     if (typeof window === 'undefined') return;
     const book = activeBookRef.current;
     if (!book) return;
 
     const sessionId = ++playbackSessionIdRef.current;
-    if (speakDelayTimerRef.current) {
-      clearTimeout(speakDelayTimerRef.current);
-      speakDelayTimerRef.current = null;
-    }
     if (retryTimerRef.current) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
@@ -689,7 +1273,7 @@ export function AudioPlayerProvider({
         setCurrentSentenceIndex(0);
         saveTtsPosition(book.id, nextPage, 0);
         notifyPageChangedIfNeeded(book, nextPage);
-        speakCurrentSentence(nextPage, 0, overrideVoiceUri, interrupt);
+        speakCurrentSentence(nextPage, 0, overrideVoiceUri, false);
       } else {
         shouldBePlayingRef.current = false;
         setIsPlaying(false);
@@ -703,7 +1287,7 @@ export function AudioPlayerProvider({
       return;
     }
 
-    // Persist exact sentence position and update state
+    // Persist exact sentence position and update highlight state
     const pageChanged = currentPageRef.current !== page;
     currentPageRef.current = page;
     currentSentenceIndexRef.current = index;
@@ -716,42 +1300,22 @@ export function AudioPlayerProvider({
     setHighlightedPhraseIndex(index);
     saveTtsPosition(book.id, page, index);
 
-    const activeUri =
-      overrideVoiceUri !== undefined ? overrideVoiceUri : selectedVoiceUriRef.current;
+    const activeUri = normalizeToEdgeVoiceUri(
+      overrideVoiceUri !== undefined ? overrideVoiceUri : selectedVoiceUriRef.current
+    );
+    const voiceId = normalizeToEdgeVoiceId(activeUri);
+    const rawPitch = Number.isFinite(speechPitchRef.current) ? speechPitchRef.current : 1.0;
+    const effectivePitch =
+      voiceId === 'pt-BR-AntonioNeural' ? 1.0 : Math.min(2.0, Math.max(0.5, rawPitch));
     const processedSentence = applyPronunciationRules(sentenceToRead);
+    const baseHash = hashText(processedSentence);
+    const textHash =
+      Math.abs(effectivePitch - 1.0) >= 0.05
+        ? `${baseHash}_p${Math.round(effectivePitch * 10)}`
+        : baseHash;
     const rate = speechSpeedRef.current;
-    const pitch = speechPitchRef.current;
-    const volume = speechVolumeRef.current;
 
-    const advanceToNextChunk = () => {
-      if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-      if (index + 1 < pageSentences.length) {
-        const nextIdx = index + 1;
-        currentSentenceIndexRef.current = nextIdx;
-        setCurrentSentenceIndex(nextIdx);
-        saveTtsPosition(book.id, page, nextIdx);
-        speakCurrentSentence(page, nextIdx, overrideVoiceUri, false);
-      } else if (page < book.totalPages) {
-        const nextPage = page + 1;
-        currentPageRef.current = nextPage;
-        currentSentenceIndexRef.current = 0;
-        setCurrentPage(nextPage);
-        setCurrentSentenceIndex(0);
-        saveTtsPosition(book.id, nextPage, 0);
-        notifyPageChangedIfNeeded(book, nextPage);
-        speakCurrentSentence(nextPage, 0, overrideVoiceUri, false);
-      } else {
-        shouldBePlayingRef.current = false;
-        setIsPlaying(false);
-        setHighlightedPhraseIndex(null);
-        stopTtsAudioElement();
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.playbackState = 'paused';
-        }
-      }
-    };
-
-    const chunkUniqueKey = `${book.id}:${page}:${index}`;
+    const chunkUniqueKey = `${book.id}:${voiceId}:${page}:${index}`;
     const estimatedChunkMs = Math.max(
       9000,
       Math.ceil((processedSentence.length / Math.max(0.5, rate)) * 125) + 5500
@@ -762,367 +1326,170 @@ export function AudioPlayerProvider({
     lastAudioCurrentTimeRef.current = 0;
     lastPrefetchCheckKeyRef.current = '';
 
-    const handleNeuralRetryOrAdvance = (reason: string, voiceId: string, evictCache = false) => {
+    const audio = ttsAudioRef.current;
+    if (!audio) return;
+
+    startSilentAudioKeepAlive();
+
+    const playRealMp3Url = (blobUrl: string) => {
       if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
       isFetchingCurrentChunkRef.current = false;
       fetchStartedAtRef.current = 0;
+      isPlayingPlaceholderRef.current = false;
+      setIsTtsConnecting(false);
+      setTtsErrorMessage(null);
 
-      if (evictCache) {
-        evictAudioBlobFromCache(voiceId, pitch, processedSentence);
+      isSwappingSrcRef.current = true;
+      if (swapGuardTimerRef.current) {
+        clearTimeout(swapGuardTimerRef.current);
       }
 
-      if (chunkRetryRef.current.key !== chunkUniqueKey) {
-        chunkRetryRef.current = { key: chunkUniqueKey, attempts: 0 };
+      audio.loop = false;
+      audio.src = blobUrl;
+      try {
+        audio.load();
+      } catch {
+        // Ignore load errors
+      }
+      audio.defaultPlaybackRate = speechSpeedRef.current;
+      audio.playbackRate = speechSpeedRef.current;
+      audio.volume = speechVolumeRef.current;
+
+      const now = Date.now();
+      chunkStartedAtRef.current = now;
+      lastAudioProgressAtRef.current = now;
+      lastAudioCurrentTimeRef.current = 0;
+      chunkExpectedMsRef.current = estimatedChunkMs;
+
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.playbackState = 'playing';
       }
 
-      if (chunkRetryRef.current.attempts < 1) {
-        chunkRetryRef.current.attempts += 1;
-        recordTtsStopLog({
-          event: 'retry',
-          reason: `${reason} (tentando novamente a mesma frase)`,
-          bookId: book.id,
-          page,
-          sentenceIndex: index,
-        });
-        setIsTtsConnecting(true);
-        startSilentAudioKeepAlive();
-        retryTimerRef.current = setTimeout(() => {
-          retryTimerRef.current = null;
+      const p = audio.play();
+      swapGuardTimerRef.current = setTimeout(() => {
+        isSwappingSrcRef.current = false;
+        swapGuardTimerRef.current = null;
+      }, 350);
+
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          if (playbackSessionIdRef.current !== sessionId) return;
+          isSwappingSrcRef.current = false;
+          chunkRetryRef.current = { key: '', attempts: 0 };
+          lastAudioProgressAtRef.current = Date.now();
+        }).catch((err) => {
+          isSwappingSrcRef.current = false;
           if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-          speakCurrentSentenceRef.current(page, index, overrideVoiceUri, false);
-        }, 300);
-        return;
-      }
-
-      consecutiveSkipRef.current += 1;
-      recordTtsStopLog({
-        event: 'skip',
-        reason: `${reason} (avançando após falha na nova tentativa)`,
-        bookId: book.id,
-        page,
-        sentenceIndex: index,
-      });
-
-      if (consecutiveSkipRef.current >= 6) {
-        recordTtsStopLog({
-          event: 'stop',
-          reason: 'Muitas falhas consecutivas de rede/áudio',
-          bookId: book.id,
-          page,
-          sentenceIndex: index,
+          const errName = (err as Error)?.name || '';
+          if (errName === 'AbortError') return;
+          recordTtsStopLog({
+            event: 'error',
+            reason: `play_rejected:${errName || (err as Error)?.message || 'unknown'}`,
+            bookId: book.id,
+            page,
+            sentenceIndex: index,
+          });
+          const msg =
+            errName === 'NotAllowedError'
+              ? `O navegador bloqueou o início automático do áudio com ${getEdgeVoiceLabel(voiceId)}. Toque em reproduzir novamente.`
+              : `Não foi possível reproduzir o áudio com ${getEdgeVoiceLabel(voiceId)}. Toque em reproduzir para tentar novamente.`;
+          failPlaybackWithVoiceError(voiceId, msg);
         });
-        setTtsErrorMessage('Conexão instável com o áudio. Toque em play para retomar.');
-        shouldBePlayingRef.current = false;
-        setIsPlaying(false);
-        setIsTtsConnecting(false);
-        stopTtsAudioElement();
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.playbackState = 'paused';
-        }
-        return;
       }
 
-      chunkRetryRef.current = { key: '', attempts: 0 };
-      advanceToNextChunk();
+      prefetchUpcomingChunks(book, page, index + 1, voiceId, 2);
     };
 
-    const startNeuralMp3Playback = (fallbackVoiceId?: string) => {
-      if (
-        typeof window !== 'undefined' &&
-        window.speechSynthesis &&
-        (window.speechSynthesis.speaking || window.speechSynthesis.pending)
-      ) {
-        window.speechSynthesis.cancel();
+    const cacheKey = getChunkCacheKey(book.id, voiceId, page, index, textHash);
+    const cachedUrl = audioBlobCacheRef.current.get(cacheKey);
+    if (cachedUrl) {
+      playRealMp3Url(cachedUrl);
+      return;
+    }
+
+    isFetchingCurrentChunkRef.current = true;
+    fetchStartedAtRef.current = Date.now();
+    setIsTtsConnecting(true);
+    startSilentAudioKeepAlive();
+
+    // Prime the main TTS <audio> element synchronously inside the user gesture
+    // so iOS Safari/WKWebView allows async play() when the fetched MP3 arrives.
+    if (_interrupt && silentWavUrlRef.current && audio.paused) {
+      try {
+        isSwappingSrcRef.current = true;
+        isPlayingPlaceholderRef.current = true;
+        audio.loop = true;
+        audio.src = silentWavUrlRef.current;
+        const unlockPromise = audio.play();
+        if (unlockPromise && typeof unlockPromise.catch === 'function') {
+          unlockPromise.catch(() => {});
+        }
+        setTimeout(() => {
+          if (isPlayingPlaceholderRef.current) {
+            isSwappingSrcRef.current = false;
+          }
+        }, 250);
+      } catch {
+        // Ignore unlock errors
       }
+    }
 
-      const audio = ttsAudioRef.current;
-      if (!audio) return;
-
-      const voiceId = fallbackVoiceId || extractNeuralVoiceId(activeUri);
-      const cacheKey = getChunkCacheKey(voiceId, pitch, processedSentence);
-      const cachedUrl = audioBlobCacheRef.current.get(cacheKey);
-
-      // Keep dedicated silent WAV session alive during ALL neural playback & fetch gaps
-      startSilentAudioKeepAlive();
-
-      const playRealMp3Url = (blobUrl: string) => {
+    getOrFetchChunkAudioUrl(book.id, page, index, sentenceToRead, voiceId, 'live')
+      .then((blobUrl) => {
+        if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
+        playRealMp3Url(blobUrl);
+      })
+      .catch((err) => {
         if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
         isFetchingCurrentChunkRef.current = false;
         fetchStartedAtRef.current = 0;
-        isPlayingPlaceholderRef.current = false;
-        setIsTtsConnecting(false);
-        setTtsErrorMessage(null);
 
-        // Guard against benign pause/abort events triggered by replacing audio.src
-        isSwappingSrcRef.current = true;
-        if (swapGuardTimerRef.current) {
-          clearTimeout(swapGuardTimerRef.current);
-        }
+        const errMsg = (err as Error)?.message || '';
+        const isOfflineMiss = !getIsOnline() || /offline/i.test(errMsg);
 
-        audio.loop = false;
-        audio.src = blobUrl;
-        audio.defaultPlaybackRate = speechSpeedRef.current;
-        audio.playbackRate = speechSpeedRef.current;
-        audio.volume = speechVolumeRef.current;
-
-        const now = Date.now();
-        utteranceStartedAtRef.current = now;
-        chunkStartedAtRef.current = now;
-        lastAudioProgressAtRef.current = now;
-        lastAudioCurrentTimeRef.current = 0;
-        chunkExpectedMsRef.current = estimatedChunkMs;
-
-        if ('mediaSession' in navigator) {
-          navigator.mediaSession.playbackState = 'playing';
-        }
-
-        const p = audio.play();
-        swapGuardTimerRef.current = setTimeout(() => {
-          isSwappingSrcRef.current = false;
-          swapGuardTimerRef.current = null;
-        }, 350);
-
-        if (p && typeof p.then === 'function') {
-          p.then(() => {
-            if (playbackSessionIdRef.current !== sessionId) return;
-            isSwappingSrcRef.current = false;
-            consecutiveSkipRef.current = 0;
-            lastAudioProgressAtRef.current = Date.now();
-          }).catch((err) => {
-            isSwappingSrcRef.current = false;
-            if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-            const errName = (err as Error)?.name || '';
-            if (errName === 'AbortError') return;
-            if (isCapacitorNative()) {
-              startLocalSystemSpeech();
-              return;
-            }
-            handleNeuralRetryOrAdvance(
-              `play_rejected:${errName || (err as Error)?.message || 'unknown'}`,
-              voiceId,
-              false
-            );
-          });
-        }
-
-        prefetchUpcomingChunks(book, page, index + 1, voiceId, pitch, 6);
-      };
-
-      if (cachedUrl) {
-        playRealMp3Url(cachedUrl);
-      } else {
-        isFetchingCurrentChunkRef.current = true;
-        fetchStartedAtRef.current = Date.now();
-        setIsTtsConnecting(true);
-        startSilentAudioKeepAlive();
-        prefetchUpcomingChunks(book, page, index + 1, voiceId, pitch, 6);
-
-        getOrFetchChunkAudioUrl(sentenceToRead, voiceId, pitch)
-          .then((blobUrl) => {
-            if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-            playRealMp3Url(blobUrl);
-          })
-          .catch((err) => {
-            if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-            if (isCapacitorNative()) {
-              startLocalSystemSpeech();
-              return;
-            }
-            const errMsg = (err as Error)?.message || 'fetch_failed';
-            handleNeuralRetryOrAdvance(`fetch_error:${errMsg}`, voiceId, true);
-          });
-      }
-    };
-
-    const startLocalSystemSpeech = () => {
-      if (typeof window === 'undefined' || !window.speechSynthesis) {
-        if (!isCapacitorNative()) {
-          startNeuralMp3Playback(extractNeuralVoiceId(activeUri));
-        } else {
-          shouldBePlayingRef.current = false;
-          setIsPlaying(false);
-          setIsTtsConnecting(false);
-          setTtsErrorMessage('Voz nativa indisponível neste aparelho.');
-        }
-        return;
-      }
-
-      // Pause silent WAV before local speechSynthesis so iOS audio session doesn't mute Web Speech
-      stopTtsAudioElement();
-      setIsTtsConnecting(false);
-      localWatchdogRetriesRef.current = 0;
-
-      const activeDeviceVoice = resolveSystemVoiceForUri(activeUri);
-      const expectedMs = Math.max(
-        9000,
-        Math.ceil((processedSentence.length / Math.max(0.5, rate)) * 130) + 6000
-      );
-      utteranceStartedAtRef.current = Date.now();
-      utteranceMaxDurationMsRef.current = expectedMs;
-
-      const triggerWebSpeech = (forceNoVoiceObject = false) => {
-        if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-
-        const utterance = new SpeechSynthesisUtterance(processedSentence);
-        utterance.lang = activeDeviceVoice?.lang || 'pt-BR';
-        if (!forceNoVoiceObject && activeDeviceVoice) {
-          utterance.voice = activeDeviceVoice;
-        }
-        utterance.rate = rate;
-        utterance.pitch = pitch;
-        utterance.volume = volume;
-
-        utterance.onstart = () => {
-          if (playbackSessionIdRef.current !== sessionId) return;
-          localWatchdogRetriesRef.current = 0;
-          utteranceStartedAtRef.current = Date.now();
-          setIsPlaying(true);
-          setHighlightedPhraseIndex(index);
-          setTtsErrorMessage(null);
-          if ('mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'playing';
+        if (!isOfflineMiss) {
+          if (chunkRetryRef.current.key !== chunkUniqueKey) {
+            chunkRetryRef.current = { key: chunkUniqueKey, attempts: 0 };
           }
-        };
-
-        utterance.onend = () => {
-          if (activeUtteranceRef.current === utterance) {
-            activeUtteranceRef.current = null;
-          }
-          if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-          advanceToNextChunk();
-        };
-
-        utterance.onerror = (event) => {
-          if (activeUtteranceRef.current === utterance) {
-            activeUtteranceRef.current = null;
-          }
-          if (playbackSessionIdRef.current !== sessionId) return;
-          const benignErrors = ['interrupted', 'canceled', 'success'];
-          if (event.error && benignErrors.includes(event.error)) {
-            return;
-          }
-          console.warn('[Local TTS] playback event:', event.error || event);
-          // Retry once without forcing a specific voice object on iOS, then advance without stalling
-          if (!forceNoVoiceObject && shouldBePlayingRef.current) {
+          if (chunkRetryRef.current.attempts < 1) {
+            chunkRetryRef.current.attempts += 1;
+            evictAudioBlobFromCache(book.id, voiceId, page, index, textHash);
             recordTtsStopLog({
               event: 'retry',
-              reason: `local_tts_error:${event.error || 'unknown'}`,
+              reason: `fetch_retry:${errMsg}`,
               bookId: book.id,
               page,
               sentenceIndex: index,
             });
-            triggerWebSpeech(true);
-          } else {
-            recordTtsStopLog({
-              event: 'skip',
-              reason: `local_tts_skip:${event.error || 'unknown'}`,
-              bookId: book.id,
-              page,
-              sentenceIndex: index,
-            });
-            advanceToNextChunk();
-          }
-        };
-
-        // Keep strong ref so browser GC never cancels onend
-        activeUtteranceRef.current = utterance;
-        utteranceStartedAtRef.current = Date.now();
-
-        try {
-          if (window.speechSynthesis.paused) {
-            window.speechSynthesis.resume();
-          }
-          window.speechSynthesis.speak(utterance);
-        } catch (err) {
-          console.warn('[Local TTS] speak exception:', err);
-          if (!forceNoVoiceObject) {
-            triggerWebSpeech(true);
-          }
-        }
-      };
-
-      if (interrupt && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) {
-        window.speechSynthesis.cancel();
-        speakDelayTimerRef.current = setTimeout(() => triggerWebSpeech(false), 45);
-      } else {
-        triggerWebSpeech(false);
-      }
-    };
-
-    // 1. Curated realistic neural background voices (Antonio, Francisca, Thalita, Duarte, Raquel, Guy, Jenny, Elvira)
-    // Used on both web and native IPA with continuous pre-fetched MP3 streaming & silent keep-alive!
-    if (isNeuralVoiceUri(activeUri)) {
-      startNeuralMp3Playback();
-      return;
-    }
-
-    // 2. Native Capacitor TTS for explicit local device voices when running inside .ipa/.apk
-    const capPlugin = isCapacitorNative() ? getCapacitorTTSPlugin() : null;
-    if (capPlugin) {
-      stopTtsAudioElement();
-      setIsTtsConnecting(false);
-      const activeDeviceVoice = resolveSystemVoiceForUri(activeUri);
-
-      const runCapacitorSpeak = async (allowVoiceIndex = true) => {
-        try {
-          if (interrupt) {
-            await capPlugin.stop().catch(() => {});
-          }
-          if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-          utteranceStartedAtRef.current = Date.now();
-          setIsPlaying(true);
-          setTtsErrorMessage(null);
-          if ('mediaSession' in navigator) {
-            navigator.mediaSession.playbackState = 'playing';
-          }
-          const voiceIndex =
-            allowVoiceIndex && activeDeviceVoice
-              ? capacitorVoiceIndexMapRef.current.get(activeDeviceVoice.voiceURI)
-              : undefined;
-          const speakOptions: {
-            text: string;
-            lang: string;
-            rate: number;
-            pitch: number;
-            volume: number;
-            category: string;
-            voice?: number;
-          } = {
-            text: processedSentence,
-            lang: activeDeviceVoice?.lang || 'pt-BR',
-            rate: Math.min(2.0, Math.max(0.5, rate)),
-            pitch: Math.min(2.0, Math.max(0.5, pitch)),
-            volume: Math.min(1.0, Math.max(0.0, volume)),
-            category: 'playback',
-          };
-          if (typeof voiceIndex === 'number' && Number.isInteger(voiceIndex) && voiceIndex >= 0) {
-            speakOptions.voice = voiceIndex;
-          }
-          await capPlugin.speak(speakOptions);
-          advanceToNextChunk();
-        } catch (err) {
-          if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
-          if (allowVoiceIndex) {
-            console.warn('[Capacitor TTS] retrying without explicit voice index:', err);
-            runCapacitorSpeak(false);
+            setIsTtsConnecting(true);
+            retryTimerRef.current = setTimeout(() => {
+              retryTimerRef.current = null;
+              if (playbackSessionIdRef.current !== sessionId || !shouldBePlayingRef.current) return;
+              speakCurrentSentenceRef.current(page, index, overrideVoiceUri, false);
+            }, 600);
             return;
           }
-          console.warn('[Capacitor TTS] falling back to Web Speech:', err);
-          startLocalSystemSpeech();
         }
-      };
-      runCapacitorSpeak(true);
-      return;
-    }
 
-    // 3. Web Speech API fallback for local voices
-    startLocalSystemSpeech();
+        recordTtsStopLog({
+          event: 'error',
+          reason: `fetch_failed:${errMsg}`,
+          bookId: book.id,
+          page,
+          sentenceIndex: index,
+        });
+        // STRICTLY no speechSynthesis fallback and no voice substitution!
+        failPlaybackWithVoiceError(
+          voiceId,
+          errMsg ||
+            `Não foi possível gerar o áudio com ${getEdgeVoiceLabel(voiceId)}. Toque para tentar novamente.`
+        );
+      });
   };
 
   const handleAudioEnded = (source = 'onEnded') => {
     if (isPlayingPlaceholderRef.current) return;
     if (!shouldBePlayingRef.current) return;
-    if (!isNeuralVoiceUri(selectedVoiceUriRef.current)) return;
 
     const book = activeBookRef.current;
     if (!book) return;
@@ -1137,7 +1504,6 @@ export function AudioPlayerProvider({
       return;
     }
     lastEndedGuardRef.current = guardKey;
-    consecutiveSkipRef.current = 0;
     chunkRetryRef.current = { key: '', attempts: 0 };
 
     if (source !== 'onEnded') {
@@ -1189,16 +1555,13 @@ export function AudioPlayerProvider({
     if (!activeBookRef.current) return;
     setTtsErrorMessage(null);
     lastEndedGuardRef.current = '';
-    consecutiveSkipRef.current = 0;
     chunkRetryRef.current = { key: '', attempts: 0 };
     shouldBePlayingRef.current = true;
     setIsPlaying(true);
     if ('mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'playing';
     }
-    if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
-      startSilentAudioKeepAlive();
-    }
+    startSilentAudioKeepAlive();
     speakCurrentSentenceRef.current(
       currentPageRef.current,
       currentSentenceIndexRef.current,
@@ -1219,11 +1582,11 @@ export function AudioPlayerProvider({
         sentenceIndex: currentSentenceIndexRef.current,
       });
     }
+    playbackSessionIdRef.current += 1;
     shouldBePlayingRef.current = false;
     setIsPlaying(false);
     setIsTtsConnecting(false);
     stopTtsAudioElement();
-    cancelActiveSpeech();
     if (book) {
       saveTtsPosition(book.id, currentPageRef.current, currentSentenceIndexRef.current);
     }
@@ -1243,6 +1606,7 @@ export function AudioPlayerProvider({
         sentenceIndex: currentSentenceIndexRef.current,
       });
     }
+    playbackSessionIdRef.current += 1;
     shouldBePlayingRef.current = false;
     setIsPlaying(false);
     setIsTtsConnecting(false);
@@ -1250,10 +1614,8 @@ export function AudioPlayerProvider({
     setSleepTimeLeft(null);
     setSelectedSleepDuration(null);
     lastEndedGuardRef.current = '';
-    consecutiveSkipRef.current = 0;
     chunkRetryRef.current = { key: '', attempts: 0 };
     stopTtsAudioElement();
-    cancelActiveSpeech();
     activeBookRef.current = null;
     setActiveAudioBook(null);
     if ('mediaSession' in navigator) {
@@ -1281,7 +1643,7 @@ export function AudioPlayerProvider({
       targetPage = Math.max(1, Math.min(book.totalPages || 1, targetPage));
 
       if (!sameBook) {
-        cancelActiveSpeech();
+        playbackSessionIdRef.current += 1;
         stopTtsAudioElement();
         lastPersistedPageRef.current = { bookId: book.id, page: targetPage };
       }
@@ -1298,16 +1660,13 @@ export function AudioPlayerProvider({
       notifyPageChangedIfNeeded(book, targetPage);
 
       lastEndedGuardRef.current = '';
-      consecutiveSkipRef.current = 0;
       chunkRetryRef.current = { key: '', attempts: 0 };
       shouldBePlayingRef.current = true;
       setIsPlaying(true);
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'playing';
       }
-      if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
-        startSilentAudioKeepAlive();
-      }
+      startSilentAudioKeepAlive();
       speakCurrentSentenceRef.current(targetPage, targetSentence, undefined, true);
     },
     []
@@ -1348,6 +1707,7 @@ export function AudioPlayerProvider({
     const pageChanged = currentPageRef.current !== targetPage;
     currentPageRef.current = targetPage;
     currentSentenceIndexRef.current = targetIndex;
+    lastEndedGuardRef.current = '';
     if (pageChanged) {
       setCurrentPage(targetPage);
       notifyPageChangedIfNeeded(book, targetPage);
@@ -1370,6 +1730,7 @@ export function AudioPlayerProvider({
       const pageChanged = currentPageRef.current !== safePage;
       currentPageRef.current = safePage;
       currentSentenceIndexRef.current = sentenceIndex;
+      lastEndedGuardRef.current = '';
       if (pageChanged) {
         setCurrentPage(safePage);
         notifyPageChangedIfNeeded(book, safePage);
@@ -1391,29 +1752,22 @@ export function AudioPlayerProvider({
     if (typeof window !== 'undefined') {
       localStorage.setItem(TTS_SPEED_KEY, speed.toString());
     }
-    if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
-      const audio = ttsAudioRef.current;
-      if (audio && !isPlayingPlaceholderRef.current) {
-        audio.defaultPlaybackRate = speed;
-        audio.playbackRate = speed;
-      }
-    } else if (shouldBePlayingRef.current) {
-      speakCurrentSentenceRef.current(
-        currentPageRef.current,
-        currentSentenceIndexRef.current,
-        undefined,
-        true
-      );
+    const audio = ttsAudioRef.current;
+    if (audio && !isPlayingPlaceholderRef.current) {
+      audio.defaultPlaybackRate = speed;
+      audio.playbackRate = speed;
     }
   }, []);
 
   const handleSetPitch = useCallback((pitch: number) => {
-    setSpeechPitchState(pitch);
-    speechPitchRef.current = pitch;
+    const safePitch = Math.min(2.0, Math.max(0.5, pitch));
+    setSpeechPitchState(safePitch);
+    speechPitchRef.current = safePitch;
     if (typeof window !== 'undefined') {
-      localStorage.setItem(TTS_PITCH_KEY, pitch.toString());
+      localStorage.setItem(TTS_PITCH_KEY, safePitch.toString());
     }
-    if (shouldBePlayingRef.current) {
+    const voiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+    if (shouldBePlayingRef.current && voiceId !== 'pt-BR-AntonioNeural') {
       speakCurrentSentenceRef.current(
         currentPageRef.current,
         currentSentenceIndexRef.current,
@@ -1423,22 +1777,43 @@ export function AudioPlayerProvider({
     }
   }, []);
 
-  const handleSetVoiceUri = useCallback((uri: string) => {
-    const normalized = uri || DEFAULT_BACKGROUND_VOICE_URI;
-    setSelectedVoiceUriState(normalized);
-    selectedVoiceUriRef.current = normalized;
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(TTS_VOICE_URI_KEY, normalized);
-    }
-    if (shouldBePlayingRef.current) {
-      speakCurrentSentenceRef.current(
-        currentPageRef.current,
-        currentSentenceIndexRef.current,
-        normalized,
-        true
-      );
-    }
-  }, []);
+  const handleSetVoiceUri = useCallback(
+    (uri: string) => {
+      const normalizedUri = normalizeToEdgeVoiceUri(uri);
+      const nextVoiceId = normalizeToEdgeVoiceId(normalizedUri);
+      const prevVoiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+
+      setSelectedVoiceUriState(normalizedUri);
+      selectedVoiceUriRef.current = normalizedUri;
+      setTtsErrorMessage(null);
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(TTS_VOICE_URI_KEY, normalizedUri);
+      }
+
+      if (nextVoiceId !== prevVoiceId) {
+        // Abort in-flight generation for the old voice, but KEEP all its cached IndexedDB audio!
+        if (activeGenerationRef.current && activeGenerationRef.current.voiceId !== nextVoiceId) {
+          activeGenerationRef.current.controller.abort();
+        }
+        generationQueueRef.current = [];
+        lastEndedGuardRef.current = '';
+        chunkRetryRef.current = { key: '', attempts: 0 };
+
+        // Immediately hydrate cache status and start generating missing chunks for the new voice
+        void syncLibraryStatusesAndQueue(libraryBooksRef.current, nextVoiceId, false);
+      }
+
+      if (shouldBePlayingRef.current) {
+        speakCurrentSentenceRef.current(
+          currentPageRef.current,
+          currentSentenceIndexRef.current,
+          normalizedUri,
+          true
+        );
+      }
+    },
+    [syncLibraryStatusesAndQueue]
+  );
 
   const handleSetSleepTimer = useCallback((minutes: number | null) => {
     if (minutes === null) {
@@ -1464,16 +1839,37 @@ export function AudioPlayerProvider({
 
   const handleSyncBookDeleted = useCallback(
     (bookId: string) => {
+      // Cancel any running or queued background generation for this book
+      if (activeGenerationRef.current?.bookId === bookId) {
+        activeGenerationRef.current.controller.abort();
+      }
+      generationQueueRef.current = generationQueueRef.current.filter((item) => item.bookId !== bookId);
+      libraryBooksRef.current = libraryBooksRef.current.filter((b) => b.id !== bookId);
+      evictBookFromMemoryCache(bookId);
+      scheduleBookStatusUpdate(bookId, null, true);
+      void deleteAudioForBook(bookId);
+
       if (activeBookRef.current?.id === bookId) {
         handleStop();
       }
     },
-    [handleStop]
+    [handleStop, scheduleBookStatusUpdate]
   );
 
-  const handleSyncSettings = useCallback((newSettings: AppSettings) => {
-    settingsRef.current = newSettings;
-  }, []);
+  const handleSyncSettings = useCallback(
+    (newSettings: AppSettings) => {
+      settingsRef.current = newSettings;
+      const nextSig = computePronunciationSignature(newSettings.pronunciations);
+      if (nextSig !== lastPronunciationSigRef.current) {
+        lastPronunciationSigRef.current = nextSig;
+        if (libraryBooksRef.current.length > 0) {
+          const currentVoiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+          void syncLibraryStatusesAndQueue(libraryBooksRef.current, currentVoiceId, true);
+        }
+      }
+    },
+    [syncLibraryStatusesAndQueue]
+  );
 
   const handleRegisterPagePersistCallback = useCallback(
     (cb: ((bookId: string, page: number, progress: number) => void) | null) => {
@@ -1492,14 +1888,16 @@ export function AudioPlayerProvider({
   const handleSkipSentencesRef = useRef(handleSkipSentences);
   const speakCurrentSentenceRef = useRef(speakCurrentSentence);
   const handleAudioEndedRef = useRef(handleAudioEnded);
+  const syncLibraryStatusesAndQueueRef = useRef(syncLibraryStatusesAndQueue);
 
   handlePlayRef.current = handlePlay;
   handlePauseRef.current = handlePause;
   handleSkipSentencesRef.current = handleSkipSentences;
   speakCurrentSentenceRef.current = speakCurrentSentence;
   handleAudioEndedRef.current = handleAudioEnded;
+  syncLibraryStatusesAndQueueRef.current = syncLibraryStatusesAndQueue;
 
-  // Sleep Timer countdown (global so it works even after closing the book)
+  // Sleep Timer countdown
   useEffect(() => {
     if (sleepTimeLeft === null || sleepTimeLeft <= 0) return;
 
@@ -1517,7 +1915,7 @@ export function AudioPlayerProvider({
     return () => clearInterval(interval);
   }, [sleepTimeLeft]);
 
-  // Global MediaSession Metadata (only updates on book or page change, never per sentence!)
+  // Global MediaSession Metadata
   useEffect(() => {
     if (typeof window === 'undefined' || !('mediaSession' in navigator) || !activeAudioBook) {
       return;
@@ -1551,7 +1949,7 @@ export function AudioPlayerProvider({
     currentPage,
   ]);
 
-  // Global MediaSession Action Handlers (registered once!)
+  // Global MediaSession Action Handlers
   useEffect(() => {
     if (typeof window === 'undefined' || !('mediaSession' in navigator)) return;
 
@@ -1583,161 +1981,44 @@ export function AudioPlayerProvider({
     };
   }, []);
 
-  // Global Background Watchdog & Auto-Resume (handles screen lock, backgrounding, dropped onend, stalls, timeouts)
+  // Global Background Watchdog & Online Resume
   useEffect(() => {
     if (typeof window === 'undefined') return;
-
-    const advanceLocalToNext = (book: Book, reason: string) => {
-      const page = currentPageRef.current;
-      const idx = currentSentenceIndexRef.current;
-      const pageChunks = splitTextIntoChunks(book.content[page - 1] || '', 200);
-      localWatchdogRetriesRef.current = 0;
-
-      recordTtsStopLog({
-        event: 'ended_missed',
-        reason,
-        bookId: book.id,
-        page,
-        sentenceIndex: idx,
-      });
-
-      if (idx + 1 < pageChunks.length) {
-        speakCurrentSentenceRef.current(page, idx + 1, undefined, true);
-      } else if (page < book.totalPages) {
-        notifyPageChangedIfNeeded(book, page + 1);
-        speakCurrentSentenceRef.current(page + 1, 0, undefined, true);
-      } else {
-        shouldBePlayingRef.current = false;
-        setIsPlaying(false);
-        setHighlightedPhraseIndex(null);
-        stopTtsAudioElement();
-      }
-    };
 
     const recoverPlaybackIfNeeded = (reason: string) => {
       const book = activeBookRef.current;
       if (!shouldBePlayingRef.current || !book) return;
-      if (isCapacitorNative() && getCapacitorTTSPlugin()) return;
 
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'playing';
       }
 
-      if (isNeuralVoiceUri(selectedVoiceUriRef.current)) {
-        startSilentAudioKeepAlive();
-        const audio = ttsAudioRef.current;
-        if (!audio) return;
+      startSilentAudioKeepAlive();
+      const audio = ttsAudioRef.current;
+      if (!audio) return;
 
-        const now = Date.now();
-        const page = currentPageRef.current;
-        const idx = currentSentenceIndexRef.current;
-        const chunkKey = `${book.id}:${page}:${idx}`;
+      const now = Date.now();
+      const page = currentPageRef.current;
+      const idx = currentSentenceIndexRef.current;
+      const voiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+      const chunkKey = `${book.id}:${voiceId}:${page}:${idx}`;
 
-        // 1. Fetch timeout recovery (never hang forever waiting on mobile network)
-        if (isFetchingCurrentChunkRef.current) {
-          if (fetchStartedAtRef.current > 0 && now - fetchStartedAtRef.current > 15000) {
-            isFetchingCurrentChunkRef.current = false;
-            fetchStartedAtRef.current = 0;
-            if (chunkRetryRef.current.key !== chunkKey) {
-              chunkRetryRef.current = { key: chunkKey, attempts: 0 };
-            }
-            if (chunkRetryRef.current.attempts < 1) {
-              chunkRetryRef.current.attempts += 1;
-              recordTtsStopLog({
-                event: 'timeout',
-                reason: `fetch_timeout:${reason} (tentando novamente)`,
-                bookId: book.id,
-                page,
-                sentenceIndex: idx,
-              });
-              speakCurrentSentenceRef.current(page, idx, undefined, false);
-            } else {
-              recordTtsStopLog({
-                event: 'skip',
-                reason: `fetch_timeout:${reason} (avançando)`,
-                bookId: book.id,
-                page,
-                sentenceIndex: idx,
-              });
-              chunkRetryRef.current = { key: '', attempts: 0 };
-              handleAudioEndedRef.current('fetch_timeout_skip');
-            }
-          }
-          return;
-        }
-
-        // 2. Audio ended without firing onEnded (common iOS WebKit background bug)
-        if (audio.ended && !isSwappingSrcRef.current) {
-          handleAudioEndedRef.current(`watchdog_ended:${reason}`);
-          return;
-        }
-
-        // 3. Audio reached end of duration without firing ended event
+      if (isFetchingCurrentChunkRef.current || retryTimerRef.current) {
         if (
-          !isSwappingSrcRef.current &&
-          Number.isFinite(audio.duration) &&
-          audio.duration > 0.3 &&
-          audio.currentTime >= audio.duration - 0.15 &&
-          now - lastAudioProgressAtRef.current > 1100
+          isFetchingCurrentChunkRef.current &&
+          fetchStartedAtRef.current > 0 &&
+          now - fetchStartedAtRef.current > 24000
         ) {
-          handleAudioEndedRef.current(`watchdog_at_eof:${reason}`);
-          return;
-        }
-
-        // 4. Unexpectedly paused while supposed to be playing
-        if (audio.paused && !isSwappingSrcRef.current) {
-          recordTtsStopLog({
-            event: 'recover',
-            reason: `resume_paused:${reason}`,
-            bookId: book.id,
-            page,
-            sentenceIndex: idx,
-          });
-          const p = audio.play();
-          if (p && typeof p.catch === 'function') {
-            p.catch((err) => {
-              if (!shouldBePlayingRef.current) return;
-              const errName = (err as Error)?.name || '';
-              if (errName === 'AbortError') return;
-              if (chunkRetryRef.current.key !== chunkKey) {
-                chunkRetryRef.current = { key: chunkKey, attempts: 0 };
-              }
-              if (chunkRetryRef.current.attempts < 1) {
-                chunkRetryRef.current.attempts += 1;
-                speakCurrentSentenceRef.current(page, idx, undefined, false);
-              } else {
-                chunkRetryRef.current = { key: '', attempts: 0 };
-                handleAudioEndedRef.current(`resume_failed_skip:${errName}`);
-              }
-            });
-          }
-          return;
-        }
-
-        // 5. Playing state stuck with frozen currentTime or exceeded chunk max duration
-        if (
-          !isSwappingSrcRef.current &&
-          chunkStartedAtRef.current > 0 &&
-          now - chunkStartedAtRef.current > chunkExpectedMsRef.current
-        ) {
-          handleAudioEndedRef.current(`watchdog_chunk_timeout:${reason}`);
-          return;
-        }
-
-        if (
-          !isSwappingSrcRef.current &&
-          !audio.paused &&
-          lastAudioProgressAtRef.current > 0 &&
-          now - lastAudioProgressAtRef.current > 5500
-        ) {
+          isFetchingCurrentChunkRef.current = false;
+          fetchStartedAtRef.current = 0;
           if (chunkRetryRef.current.key !== chunkKey) {
             chunkRetryRef.current = { key: chunkKey, attempts: 0 };
           }
           if (chunkRetryRef.current.attempts < 1) {
             chunkRetryRef.current.attempts += 1;
             recordTtsStopLog({
-              event: 'stall',
-              reason: `audio_stalled:${reason} (tentando novamente)`,
+              event: 'timeout',
+              reason: `fetch_timeout:${reason} (tentando novamente)`,
               bookId: book.id,
               page,
               sentenceIndex: idx,
@@ -1745,54 +2026,92 @@ export function AudioPlayerProvider({
             speakCurrentSentenceRef.current(page, idx, undefined, false);
           } else {
             chunkRetryRef.current = { key: '', attempts: 0 };
-            handleAudioEndedRef.current(`audio_stalled_skip:${reason}`);
+            failPlaybackWithVoiceError(
+              voiceId,
+              `Não foi possível carregar o áudio com ${getEdgeVoiceLabel(voiceId)} dentro do tempo limite. Tente novamente ou escolha outra voz.`
+            );
           }
         }
         return;
       }
 
-      // Local Web Speech API recovery
-      if (!window.speechSynthesis) return;
-
-      if (window.speechSynthesis.paused) {
-        try {
-          window.speechSynthesis.resume();
-        } catch {
-          // Ignore
-        }
+      if (isPlayingPlaceholderRef.current) {
+        return;
       }
 
-      const elapsed = Date.now() - utteranceStartedAtRef.current;
-
-      if (elapsed > utteranceMaxDurationMsRef.current) {
-        window.speechSynthesis.cancel();
-        advanceLocalToNext(book, `local_timeout:${reason}`);
+      if (audio.ended && !isSwappingSrcRef.current) {
+        handleAudioEndedRef.current(`watchdog_ended:${reason}`);
         return;
       }
 
       if (
-        !window.speechSynthesis.speaking &&
-        !window.speechSynthesis.pending &&
-        !speakDelayTimerRef.current &&
-        elapsed > 2500
+        !isSwappingSrcRef.current &&
+        Number.isFinite(audio.duration) &&
+        audio.duration > 0.3 &&
+        audio.currentTime >= audio.duration - 0.15 &&
+        now - lastAudioProgressAtRef.current > 1100
       ) {
-        if (localWatchdogRetriesRef.current < 1) {
-          localWatchdogRetriesRef.current += 1;
-          recordTtsStopLog({
-            event: 'recover',
-            reason: `local_retry:${reason}`,
-            bookId: book.id,
-            page: currentPageRef.current,
-            sentenceIndex: currentSentenceIndexRef.current,
+        handleAudioEndedRef.current(`watchdog_at_eof:${reason}`);
+        return;
+      }
+
+      if (audio.paused && !isSwappingSrcRef.current) {
+        recordTtsStopLog({
+          event: 'recover',
+          reason: `resume_paused:${reason}`,
+          bookId: book.id,
+          page,
+          sentenceIndex: idx,
+        });
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch((err) => {
+            if (!shouldBePlayingRef.current) return;
+            const errName = (err as Error)?.name || '';
+            if (errName === 'AbortError') return;
+            failPlaybackWithVoiceError(
+              voiceId,
+              `Reprodução interrompida com ${getEdgeVoiceLabel(voiceId)}. Toque para retomar.`
+            );
           });
-          speakCurrentSentenceRef.current(
-            currentPageRef.current,
-            currentSentenceIndexRef.current,
-            undefined,
-            true
-          );
+        }
+        return;
+      }
+
+      if (
+        !isSwappingSrcRef.current &&
+        chunkStartedAtRef.current > 0 &&
+        now - chunkStartedAtRef.current > chunkExpectedMsRef.current
+      ) {
+        handleAudioEndedRef.current(`watchdog_chunk_timeout:${reason}`);
+        return;
+      }
+
+      if (
+        !isSwappingSrcRef.current &&
+        !audio.paused &&
+        lastAudioProgressAtRef.current > 0 &&
+        now - lastAudioProgressAtRef.current > 5500
+      ) {
+        if (chunkRetryRef.current.key !== chunkKey) {
+          chunkRetryRef.current = { key: chunkKey, attempts: 0 };
+        }
+        if (chunkRetryRef.current.attempts < 1) {
+          chunkRetryRef.current.attempts += 1;
+          recordTtsStopLog({
+            event: 'stall',
+            reason: `audio_stalled:${reason} (tentando novamente)`,
+            bookId: book.id,
+            page,
+            sentenceIndex: idx,
+          });
+          speakCurrentSentenceRef.current(page, idx, undefined, false);
         } else {
-          advanceLocalToNext(book, `local_stopped_skip:${reason}`);
+          chunkRetryRef.current = { key: '', attempts: 0 };
+          failPlaybackWithVoiceError(
+            voiceId,
+            `Áudio travado com ${getEdgeVoiceLabel(voiceId)}. Toque para tentar novamente.`
+          );
         }
       }
     };
@@ -1802,7 +2121,14 @@ export function AudioPlayerProvider({
     const handlePageHide = () => recoverPlaybackIfNeeded('pagehide');
     const handlePageShow = () => recoverPlaybackIfNeeded('pageshow');
     const handleFocus = () => recoverPlaybackIfNeeded('focus');
-    const handleOnline = () => recoverPlaybackIfNeeded('online');
+    const handleOnline = () => {
+      recoverPlaybackIfNeeded('online');
+      // Resume background audio generation for books waiting on connectivity
+      if (libraryBooksRef.current.length > 0) {
+        const currentVoiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+        void syncLibraryStatusesAndQueueRef.current(libraryBooksRef.current, currentVoiceId, false);
+      }
+    };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
@@ -1841,6 +2167,9 @@ export function AudioPlayerProvider({
       syncBookMeta: handleSyncBookMeta,
       syncBookDeleted: handleSyncBookDeleted,
       syncSettings: handleSyncSettings,
+      registerLibraryBooks: handleRegisterLibraryBooks,
+      speakBook: handleSpeakBook,
+      retryBookAudio: handleRetryBookAudio,
       registerPagePersistCallback: handleRegisterPagePersistCallback,
       isCurrentlyPlaying: handleIsCurrentlyPlaying,
     }),
@@ -1860,6 +2189,9 @@ export function AudioPlayerProvider({
       handleSyncBookMeta,
       handleSyncBookDeleted,
       handleSyncSettings,
+      handleRegisterLibraryBooks,
+      handleSpeakBook,
+      handleRetryBookAudio,
       handleRegisterPagePersistCallback,
       handleIsCurrentlyPlaying,
     ]
@@ -1878,12 +2210,10 @@ export function AudioPlayerProvider({
       speechSpeed,
       speechPitch,
       selectedVoiceUri,
-      voices,
       neuralVoices,
-      resolvedMaleVoice,
-      resolvedFemaleVoice,
       sleepTimeLeft,
       selectedSleepDuration,
+      bookAudioStatuses,
     }),
     [
       activeAudioBook,
@@ -1897,19 +2227,17 @@ export function AudioPlayerProvider({
       speechSpeed,
       speechPitch,
       selectedVoiceUri,
-      voices,
       neuralVoices,
-      resolvedMaleVoice,
-      resolvedFemaleVoice,
       sleepTimeLeft,
       selectedSleepDuration,
+      bookAudioStatuses,
     ]
   );
 
   return (
     <AudioPlayerActionsContext.Provider value={actionsValue}>
       <AudioPlayerStateContext.Provider value={stateValue}>
-        {/* Dedicated silent keep-alive <audio playsInline loop>: keeps iOS AVAudioSession active during neural fetch/swap gaps */}
+        {/* Dedicated silent keep-alive <audio playsInline loop> */}
         <audio
           ref={keepAliveAudioRef}
           src={silentWavUrl || undefined}
@@ -1919,7 +2247,7 @@ export function AudioPlayerProvider({
           aria-hidden="true"
           className="fixed w-0 h-0 opacity-0 pointer-events-none"
         />
-        {/* Global persistent TTS <audio playsInline> element: NEVER unmounts when closing a book */}
+        {/* Global persistent TTS <audio playsInline> element */}
         <audio
           ref={ttsAudioRef}
           playsInline
@@ -1930,7 +2258,6 @@ export function AudioPlayerProvider({
             if (
               !audio ||
               !shouldBePlayingRef.current ||
-              !isNeuralVoiceUri(selectedVoiceUriRef.current) ||
               isSwappingSrcRef.current ||
               isFetchingCurrentChunkRef.current ||
               audio.ended
@@ -1963,72 +2290,59 @@ export function AudioPlayerProvider({
                 if (!shouldBePlayingRef.current) return;
                 const errName = (err as Error)?.name || '';
                 if (errName === 'AbortError') return;
-                const chunkKey = `${book?.id}:${page}:${idx}`;
-                if (chunkRetryRef.current.key !== chunkKey) {
-                  chunkRetryRef.current = { key: chunkKey, attempts: 0 };
-                }
-                if (chunkRetryRef.current.attempts < 1) {
-                  chunkRetryRef.current.attempts += 1;
-                  speakCurrentSentenceRef.current(page, idx, undefined, false);
-                } else {
-                  chunkRetryRef.current = { key: '', attempts: 0 };
-                  handleAudioEndedRef.current(`pause_resume_skip:${errName}`);
-                }
+                const voiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+                failPlaybackWithVoiceError(
+                  voiceId,
+                  `Reprodução pausada com ${getEdgeVoiceLabel(voiceId)}. Toque para retomar.`
+                );
               });
             }, 150);
           }}
           onError={() => {
-            if (
-              !isPlayingPlaceholderRef.current &&
-              shouldBePlayingRef.current &&
-              isNeuralVoiceUri(selectedVoiceUriRef.current)
-            ) {
+            if (!isPlayingPlaceholderRef.current && shouldBePlayingRef.current) {
               const book = activeBookRef.current;
               const page = currentPageRef.current;
               const idx = currentSentenceIndexRef.current;
-              const chunkKey = `${book?.id}:${page}:${idx}`;
+              const voiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+              const chunkKey = `${book?.id}:${voiceId}:${page}:${idx}`;
               const mediaErr = ttsAudioRef.current?.error?.code ?? 'unknown';
               setIsTtsConnecting(false);
               if (chunkRetryRef.current.key !== chunkKey) {
                 chunkRetryRef.current = { key: chunkKey, attempts: 0 };
               }
-              if (chunkRetryRef.current.attempts < 1) {
+              if (chunkRetryRef.current.attempts < 1 && book) {
                 chunkRetryRef.current.attempts += 1;
                 recordTtsStopLog({
                   event: 'error',
                   reason: `audio_element_error_code_${mediaErr} (tentando novamente)`,
-                  bookId: book?.id,
+                  bookId: book.id,
                   page,
                   sentenceIndex: idx,
                 });
-                if (book) {
-                  const rawText = book.content[page - 1] || '';
-                  const chunks = splitTextIntoChunks(rawText, 200);
-                  const sent = chunks[idx];
-                  if (sent) {
-                    evictAudioBlobFromCache(
-                      extractNeuralVoiceId(selectedVoiceUriRef.current),
-                      speechPitchRef.current,
-                      applyPronunciationRules(sent)
-                    );
-                  }
+                const rawText = book.content[page - 1] || '';
+                const chunks = splitTextIntoChunks(rawText, 200);
+                const sent = chunks[idx];
+                if (sent) {
+                  evictAudioBlobFromCache(
+                    book.id,
+                    voiceId,
+                    page,
+                    idx,
+                    hashText(applyPronunciationRules(sent))
+                  );
                 }
                 retryTimerRef.current = setTimeout(() => {
                   retryTimerRef.current = null;
                   if (shouldBePlayingRef.current) {
                     speakCurrentSentenceRef.current(page, idx, undefined, false);
                   }
-                }, 300);
+                }, 400);
               } else {
                 chunkRetryRef.current = { key: '', attempts: 0 };
-                recordTtsStopLog({
-                  event: 'skip',
-                  reason: `audio_element_error_code_${mediaErr} (avançando)`,
-                  bookId: book?.id,
-                  page,
-                  sentenceIndex: idx,
-                });
-                handleAudioEndedRef.current(`audio_error_skip_${mediaErr}`);
+                failPlaybackWithVoiceError(
+                  voiceId,
+                  `Erro ao reproduzir o áudio com ${getEdgeVoiceLabel(voiceId)}. Tente novamente.`
+                );
               }
             }
           }}
@@ -2054,8 +2368,8 @@ export function AudioPlayerProvider({
               audio.playbackRate = rate;
               if (Number.isFinite(audio.duration) && audio.duration > 0) {
                 chunkExpectedMsRef.current = Math.max(
-                  8000,
-                  Math.ceil((audio.duration / rate) * 1000) + 4500
+                  10000,
+                  Math.ceil((audio.duration / rate) * 1000) + 8000
                 );
               }
             }
@@ -2083,12 +2397,12 @@ export function AudioPlayerProvider({
               lastAudioProgressAtRef.current = Date.now();
             }
             if (audio.currentTime >= 3.0 && chunkRetryRef.current.attempts > 0) {
-              const curKey = `${activeBookRef.current?.id}:${currentPageRef.current}:${currentSentenceIndexRef.current}`;
+              const voiceId = normalizeToEdgeVoiceId(selectedVoiceUriRef.current);
+              const curKey = `${activeBookRef.current?.id}:${voiceId}:${currentPageRef.current}:${currentSentenceIndexRef.current}`;
               if (chunkRetryRef.current.key === curKey) {
                 chunkRetryRef.current = { key: '', attempts: 0 };
               }
             }
-            // Preload next phrases once playback reaches 40% of the current chunk
             if (
               Number.isFinite(audio.duration) &&
               audio.duration > 0 &&
@@ -2104,9 +2418,8 @@ export function AudioPlayerProvider({
                   activeBookRef.current,
                   p,
                   i + 1,
-                  extractNeuralVoiceId(selectedVoiceUriRef.current),
-                  speechPitchRef.current,
-                  6
+                  normalizeToEdgeVoiceId(selectedVoiceUriRef.current),
+                  2
                 );
               }
             }

@@ -1,11 +1,21 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  createUserWithEmailAndPassword,
+  EmailAuthProvider,
   GoogleAuthProvider,
+  linkWithCredential,
   onAuthStateChanged,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithCredential,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updatePassword,
   User,
+  verifyBeforeUpdateEmail,
 } from 'firebase/auth';
 import {
   collection,
@@ -25,7 +35,7 @@ import { AppSettings, Book, BookFormat, UserProfile } from '../types';
 import { getApiUrl, isCapacitorNative } from '../utils/ttsUtils';
 
 export interface CloudPreferencesData {
-  theme: 'light' | 'dark' | 'auto';
+  theme: 'light' | 'dark' | 'auto' | 'oled';
   accentColor: string;
   glassIntensity: number;
   animationsEnabled: boolean;
@@ -75,7 +85,7 @@ const VALID_STATUSES: Array<'Não Iniciado' | 'Em Andamento' | 'Concluído'> = [
   'Em Andamento',
   'Concluído',
 ];
-const VALID_THEMES: Array<'light' | 'dark' | 'auto'> = ['light', 'dark', 'auto'];
+const VALID_THEMES: Array<'light' | 'dark' | 'auto' | 'oled'> = ['light', 'dark', 'auto', 'oled'];
 
 export function sanitizeDocId(id: string): string {
   const cleaned = (id || '').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
@@ -492,12 +502,68 @@ export async function deleteCloudBook(uid: string, bookId: string): Promise<void
   }
 }
 
+export interface AuthActionResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  code?: string;
+}
+
+function mapAuthError(err: unknown): { message: string; code: string } {
+  const code = typeof (err as { code?: unknown })?.code === 'string'
+    ? (err as { code: string }).code
+    : '';
+  switch (code) {
+    case 'auth/operation-not-allowed':
+      return {
+        code,
+        message: 'O login por e-mail e senha ainda não está habilitado no Firebase Console.',
+      };
+    case 'auth/invalid-email':
+      return { code, message: 'Informe um endereço de e-mail válido.' };
+    case 'auth/user-not-found':
+    case 'auth/wrong-password':
+    case 'auth/invalid-credential':
+      return { code, message: 'E-mail ou senha incorretos.' };
+    case 'auth/weak-password':
+      return { code, message: 'Use uma senha mais forte (mínimo de 6 caracteres).' };
+    case 'auth/email-already-in-use':
+      return { code, message: 'Este e-mail já está vinculado a outra conta.' };
+    case 'auth/provider-already-linked':
+      return { code, message: 'Esta conta já possui senha definida.' };
+    case 'auth/requires-recent-login':
+      return { code, message: 'Por segurança, confirme sua identidade novamente para continuar.' };
+    case 'auth/too-many-requests':
+      return { code, message: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.' };
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return { code, message: 'Confirmação cancelada.' };
+    case 'auth/popup-blocked':
+      return { code, message: 'Permita pop-ups para confirmar sua conta Google.' };
+    case 'auth/network-request-failed':
+      return { code, message: 'Sem conexão com a internet. Verifique sua rede.' };
+    default:
+      return { code, message: 'Não foi possível concluir a operação agora. Tente novamente.' };
+  }
+}
+
 interface AuthContextValue {
   user: User | null;
   authReady: boolean;
   isSigningIn: boolean;
   authError: string | null;
+  providerIds: string[];
+  hasPasswordProvider: boolean;
+  hasGoogleProvider: boolean;
   signInWithGoogle: () => Promise<void>;
+  signInWithEmail: (email: string, password: string) => Promise<AuthActionResult>;
+  registerWithEmail: (email: string, password: string) => Promise<AuthActionResult>;
+  setPasswordForAccount: (newPassword: string) => Promise<AuthActionResult>;
+  changeAccountPassword: (currentPassword: string, newPassword: string) => Promise<AuthActionResult>;
+  changeAccountEmail: (newEmail: string, currentPassword?: string) => Promise<AuthActionResult>;
+  sendPasswordReset: (email: string) => Promise<AuthActionResult>;
+  resendEmailVerification: () => Promise<AuthActionResult>;
+  refreshUser: () => Promise<AuthActionResult>;
   signOutUser: () => Promise<void>;
   clearAuthError: () => void;
 }
@@ -506,6 +572,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
+  const [userVersion, setUserVersion] = useState(0);
   const [authReady, setAuthReady] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -658,6 +725,190 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [loginWithIdToken]);
 
+  const bumpUser = useCallback(() => {
+    setUser(auth.currentUser);
+    setUserVersion((v) => v + 1);
+  }, []);
+
+  const signInWithEmail = useCallback(async (email: string, password: string): Promise<AuthActionResult> => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      await signInWithEmailAndPassword(auth, email.trim(), password);
+      bumpUser();
+      return { ok: true, message: 'Sessão iniciada com sucesso.' };
+    } catch (err) {
+      const mapped = mapAuthError(err);
+      return { ok: false, error: mapped.message, code: mapped.code };
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [bumpUser]);
+
+  const registerWithEmail = useCallback(async (email: string, password: string): Promise<AuthActionResult> => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      try {
+        await sendEmailVerification(cred.user);
+      } catch {
+        // Non-fatal if verification email fails transiently
+      }
+      bumpUser();
+      return {
+        ok: true,
+        message: 'Conta criada! Enviamos um link de verificação para o seu e-mail.',
+      };
+    } catch (err) {
+      const mapped = mapAuthError(err);
+      return { ok: false, error: mapped.message, code: mapped.code };
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, [bumpUser]);
+
+  const setPasswordForAccount = useCallback(async (newPassword: string): Promise<AuthActionResult> => {
+    const current = auth.currentUser;
+    if (!current || !current.email) {
+      return { ok: false, error: 'Entre em uma conta com e-mail válido antes de definir uma senha.' };
+    }
+    try {
+      const credential = EmailAuthProvider.credential(current.email, newPassword);
+      try {
+        await linkWithCredential(current, credential);
+      } catch (err: any) {
+        if (err?.code === 'auth/requires-recent-login') {
+          if (isCapacitorNative()) {
+            return {
+              ok: false,
+              code: 'auth/requires-recent-login',
+              error: 'Saia e entre novamente para confirmar sua identidade antes de definir a senha.',
+            };
+          }
+          await reauthenticateWithPopup(current, googleProvider);
+          await linkWithCredential(current, credential);
+        } else {
+          throw err;
+        }
+      }
+      await current.reload();
+      bumpUser();
+      return { ok: true, message: 'Senha definida na mesma conta com sucesso.' };
+    } catch (err) {
+      const mapped = mapAuthError(err);
+      return { ok: false, error: mapped.message, code: mapped.code };
+    }
+  }, [bumpUser]);
+
+  const changeAccountPassword = useCallback(
+    async (currentPassword: string, newPassword: string): Promise<AuthActionResult> => {
+      const current = auth.currentUser;
+      if (!current || !current.email) {
+        return { ok: false, error: 'Nenhuma conta autenticada encontrada.' };
+      }
+      try {
+        const credential = EmailAuthProvider.credential(current.email, currentPassword);
+        await reauthenticateWithCredential(current, credential);
+        await updatePassword(current, newPassword);
+        await current.reload();
+        bumpUser();
+        return { ok: true, message: 'Senha atualizada com sucesso.' };
+      } catch (err) {
+        const mapped = mapAuthError(err);
+        return { ok: false, error: mapped.message, code: mapped.code };
+      }
+    },
+    [bumpUser]
+  );
+
+  const changeAccountEmail = useCallback(
+    async (newEmail: string, currentPassword?: string): Promise<AuthActionResult> => {
+      const current = auth.currentUser;
+      if (!current) {
+        return { ok: false, error: 'Nenhuma conta autenticada encontrada.' };
+      }
+      const trimmedEmail = newEmail.trim();
+      if (!trimmedEmail) {
+        return { ok: false, error: 'Informe o novo endereço de e-mail.' };
+      }
+      try {
+        const providers = current.providerData.map((p) => p.providerId);
+        const hasPwd = providers.includes('password');
+        if (hasPwd && current.email) {
+          if (!currentPassword) {
+            return { ok: false, error: 'Informe sua senha atual para confirmar a alteração.' };
+          }
+          const credential = EmailAuthProvider.credential(current.email, currentPassword);
+          await reauthenticateWithCredential(current, credential);
+        } else if (providers.includes('google.com') && !isCapacitorNative()) {
+          await reauthenticateWithPopup(current, googleProvider);
+        }
+        await verifyBeforeUpdateEmail(current, trimmedEmail);
+        return {
+          ok: true,
+          message: `Enviamos um link de confirmação para ${trimmedEmail}. O e-mail será atualizado após a confirmação.`,
+        };
+      } catch (err) {
+        const mapped = mapAuthError(err);
+        return { ok: false, error: mapped.message, code: mapped.code };
+      }
+    },
+    []
+  );
+
+  const sendPasswordReset = useCallback(async (email: string): Promise<AuthActionResult> => {
+    const trimmed = email.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'Informe seu e-mail para receber o link de redefinição.' };
+    }
+    try {
+      await sendPasswordResetEmail(auth, trimmed);
+      return {
+        ok: true,
+        message: 'Enviamos um link de redefinição de senha para o seu e-mail.',
+      };
+    } catch (err) {
+      const mapped = mapAuthError(err);
+      return { ok: false, error: mapped.message, code: mapped.code };
+    }
+  }, []);
+
+  const resendEmailVerification = useCallback(async (): Promise<AuthActionResult> => {
+    const current = auth.currentUser;
+    if (!current) {
+      return { ok: false, error: 'Nenhuma conta autenticada encontrada.' };
+    }
+    try {
+      await sendEmailVerification(current);
+      return { ok: true, message: 'Novo e-mail de verificação enviado.' };
+    } catch (err) {
+      const mapped = mapAuthError(err);
+      return { ok: false, error: mapped.message, code: mapped.code };
+    }
+  }, []);
+
+  const refreshUser = useCallback(async (): Promise<AuthActionResult> => {
+    const current = auth.currentUser;
+    if (!current) {
+      return { ok: false, error: 'Nenhuma conta conectada.' };
+    }
+    try {
+      await current.reload();
+      await current.getIdToken(true);
+      bumpUser();
+      return {
+        ok: true,
+        message: current.emailVerified
+          ? 'E-mail verificado com sucesso.'
+          : 'Ainda aguardando a confirmação no seu e-mail.',
+      };
+    } catch (err) {
+      const mapped = mapAuthError(err);
+      return { ok: false, error: mapped.message, code: mapped.code };
+    }
+  }, [bumpUser]);
+
   const signOutUser = useCallback(async () => {
     setAuthError(null);
     if (pollTimerRef.current) {
@@ -666,6 +917,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     try {
       await signOut(auth);
+      setUserVersion((v) => v + 1);
     } catch {
       setAuthError('Falha ao sair da conta.');
     }
@@ -673,17 +925,56 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const clearAuthError = useCallback(() => setAuthError(null), []);
 
+  const providerIds = useMemo(() => {
+    // Depend on userVersion so providerData updates after linkWithCredential/reload
+    void userVersion;
+    return user ? user.providerData.map((p) => p.providerId) : [];
+  }, [user, userVersion]);
+
+  const hasPasswordProvider = providerIds.includes('password');
+  const hasGoogleProvider = providerIds.includes('google.com');
+
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
       authReady,
       isSigningIn,
       authError,
+      providerIds,
+      hasPasswordProvider,
+      hasGoogleProvider,
       signInWithGoogle,
+      signInWithEmail,
+      registerWithEmail,
+      setPasswordForAccount,
+      changeAccountPassword,
+      changeAccountEmail,
+      sendPasswordReset,
+      resendEmailVerification,
+      refreshUser,
       signOutUser,
       clearAuthError,
     }),
-    [user, authReady, isSigningIn, authError, signInWithGoogle, signOutUser, clearAuthError]
+    [
+      user,
+      authReady,
+      isSigningIn,
+      authError,
+      providerIds,
+      hasPasswordProvider,
+      hasGoogleProvider,
+      signInWithGoogle,
+      signInWithEmail,
+      registerWithEmail,
+      setPasswordForAccount,
+      changeAccountPassword,
+      changeAccountEmail,
+      sendPasswordReset,
+      resendEmailVerification,
+      refreshUser,
+      signOutUser,
+      clearAuthError,
+    ]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

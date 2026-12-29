@@ -8,6 +8,8 @@ export interface DirectBookResult {
   format: string;
   source: string;
   url: string;
+  downloadUrl?: string;
+  downloadExt?: string;
   coverUrl?: string;
   year?: number;
   language?: string;
@@ -56,6 +58,7 @@ function scoreBookResult(item: DirectBookResult, normQuery: string): number {
     score += hits * 15;
   }
 
+  if (item.source === 'Ocean of PDF') score += 45;
   if (item.language && item.language.toLowerCase().startsWith('pt')) score += 30;
   if (item.directAccess) score += 25;
   if (item.coverUrl) score += 15;
@@ -91,6 +94,27 @@ export async function searchBooksDirect(rawQuery: string): Promise<DirectBookRes
     seenKeys.add(key);
     combined.push(item);
   };
+
+  pushUnique({
+    id: `oop-direct-${normQuery.replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'query'}`,
+    title: q,
+    author: 'Busca direta em oceanofpdf.com',
+    format: 'PDF, EPUB',
+    source: 'Ocean of PDF',
+    url: `https://oceanofpdf.com/?s=${encoded}`,
+    directAccess: true,
+  });
+
+  pushUnique({
+    id: `tg-nb-direct-${normQuery.replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'query'}`,
+    title: q,
+    author: 'Grupo Telegram • NOSSA BIBLIOTECA BR',
+    format: 'EPUB, PDF',
+    source: 'Nossa Biblioteca BR',
+    url: 'https://t.me/NOSSABIBLIOTECABR5',
+    language: 'PT',
+    directAccess: false,
+  });
 
   if (Array.isArray(openLibraryData?.docs)) {
     for (let i = 0; i < openLibraryData.docs.length; i++) {
@@ -182,11 +206,30 @@ export async function searchBooksDirect(rawQuery: string): Promise<DirectBookRes
       const book = gutendexData.results[i];
       if (!book?.title) continue;
       const availableFormats: string[] = [];
-      if (book.formats?.['application/epub+zip']) availableFormats.push('EPUB');
-      if (book.formats?.['application/pdf']) availableFormats.push('PDF');
-      if (book.formats?.['text/plain; charset=utf-8'] || book.formats?.['text/plain']) {
-        availableFormats.push('TXT');
-      }
+      const epubUrl =
+        typeof book.formats?.['application/epub+zip'] === 'string'
+          ? book.formats['application/epub+zip']
+          : undefined;
+      const pdfUrl =
+        typeof book.formats?.['application/pdf'] === 'string'
+          ? book.formats['application/pdf']
+          : undefined;
+      const txtUrl =
+        typeof book.formats?.['text/plain; charset=utf-8'] === 'string'
+          ? book.formats['text/plain; charset=utf-8']
+          : typeof book.formats?.['text/plain'] === 'string'
+            ? book.formats['text/plain']
+            : typeof book.formats?.['text/plain; charset=us-ascii'] === 'string'
+              ? book.formats['text/plain; charset=us-ascii']
+              : undefined;
+
+      if (epubUrl) availableFormats.push('EPUB');
+      if (pdfUrl) availableFormats.push('PDF');
+      if (txtUrl) availableFormats.push('TXT');
+
+      const preferredDownloadUrl = epubUrl || pdfUrl || txtUrl;
+      const preferredExt = epubUrl ? 'epub' : pdfUrl ? 'pdf' : txtUrl ? 'txt' : undefined;
+
       const author =
         Array.isArray(book.authors) && book.authors.length > 0
           ? String(book.authors[0].name)
@@ -205,6 +248,8 @@ export async function searchBooksDirect(rawQuery: string): Promise<DirectBookRes
         format: availableFormats.length > 0 ? availableFormats.join(', ') : 'EPUB, HTML',
         source: 'Project Gutenberg',
         url: `https://www.gutenberg.org/ebooks/${book.id}`,
+        downloadUrl: preferredDownloadUrl,
+        downloadExt: preferredExt,
         coverUrl: book.formats?.['image/jpeg'] || undefined,
         language: lang,
         directAccess: true,

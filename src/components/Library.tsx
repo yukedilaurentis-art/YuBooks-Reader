@@ -1,14 +1,15 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { 
   Search, SlidersHorizontal, Plus, BookOpen, Clock, Heart, Pin,
-  Folder, CheckCircle2, Upload, X, MoreVertical
+  Folder, CheckCircle2, Upload, X, MoreVertical, Loader2, Play, Pause
 } from 'lucide-react';
 import { Book, UserProfile } from '../types';
 import ContextMenu from './ContextMenu';
-import { useAudioPlayerActions } from '../contexts/AudioPlayerContext';
+import { useAudioPlayerActions, useAudioPlayerState } from '../contexts/AudioPlayerContext';
 import { parseBookFile } from '../utils/bookParser';
 import { fetchBookSynopsis } from '../utils/bookSynopsis';
 import { YUBOOKS_BRAND_ICON } from '../assets/logo';
+import { loadTtsPosition } from '../utils/ttsUtils';
 
 interface LibraryProps {
   books: Book[];
@@ -22,6 +23,7 @@ interface LibraryProps {
   accentColor: string;
   onDeleteBook?: (bookId: string) => void;
   translatingBookId?: string | null;
+  lastOpenedBookId?: string | null;
   translationProgress?: { completed: number; total: number } | null;
 }
 
@@ -102,6 +104,7 @@ const LazyCoverImage = React.memo(function LazyCoverImage({
     </div>
   );
 });
+
 
 const BookCard = React.memo(function BookCard({
   book,
@@ -285,13 +288,28 @@ const Library = React.memo(function Library({
   accentColor,
   onDeleteBook,
   translatingBookId,
+  lastOpenedBookId,
   translationProgress,
 }: LibraryProps) {
   const audioActions = useAudioPlayerActions();
+  const audioState = useAudioPlayerState();
   const [searchQuery, setSearchQuery] = useState('');
   const [showSearch, setShowSearch] = useState(false);
   const [sortBy, setSortBy] = useState<SortOption>('lastReadDate');
   const [showSortDropdown, setShowSortDropdown] = useState(false);
+  const sortMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showSortDropdown) return;
+    const handleOutside = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (sortMenuRef.current && target && !sortMenuRef.current.contains(target)) {
+        setShowSortDropdown(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [showSortDropdown]);
   
   // Filtering states
   const [selectedFilter, setSelectedFilter] = useState<'all' | 'favorites' | 'notStarted' | 'inProgress' | 'completed' | string>('all');
@@ -400,6 +418,17 @@ const Library = React.memo(function Library({
     startRow: 0,
     endRow: 6,
   });
+
+  useEffect(() => {
+    const handleScrollTop = (event: Event) => {
+      const customEvent = event as CustomEvent<{ tab?: string }>;
+      if (customEvent.detail?.tab === 'library') {
+        scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    };
+    window.addEventListener('yubooks:scroll-top', handleScrollTop);
+    return () => window.removeEventListener('yubooks:scroll-top', handleScrollTop);
+  }, []);
 
   // 1. Sorting options handler (pinned books always come first)
   const sortedBooks = useMemo(() => {
@@ -619,169 +648,336 @@ const Library = React.memo(function Library({
   const showImportCardInSlice = sliceEndIndex > filteredAndSortedBooks.length;
 
   return (
-    <div
-      ref={scrollContainerRef}
-      className="w-full flex-1 overflow-y-auto no-scrollbar pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+28px+env(safe-area-inset-bottom))] pt-3 px-4 md:px-8 max-w-7xl mx-auto"
-    >
-      {/* 1. Header Brand Logo & Title */}
-      <div className="flex justify-between items-center mb-6 pt-[calc(0.75rem+env(safe-area-inset-top))]">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 min-w-[36px] min-h-[36px] flex items-center justify-center flex-shrink-0">
-            <img
-              src={YUBOOKS_BRAND_ICON}
-              alt="YuBooks"
-              loading="eager"
-              decoding="sync"
-              className="w-9 h-9 object-contain select-none pointer-events-none drop-shadow-sm"
-            />
-          </div>
-          <h1 className="font-display font-bold text-xl text-gray-900 dark:text-white tracking-tight leading-none whitespace-nowrap">
-            YuBooks
-          </h1>
-        </div>
+    <div className="relative w-full flex-1 flex flex-col overflow-hidden">
+      {/* Fixed Header with subtle blur fade */}
+      <header className="app-fixed-header select-none">
+        <div className="app-fixed-header-inner max-w-7xl mx-auto px-4 md:px-8 pt-[calc(0.65rem+env(safe-area-inset-top))] pb-2">
+          {/* 1. Header Brand Logo & Title */}
+          <div className="flex justify-between items-center min-h-[44px]">
+            <div className="app-fixed-header-item flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 min-w-[32px] min-h-[32px] flex items-center justify-center flex-shrink-0">
+                <img
+                  src={YUBOOKS_BRAND_ICON}
+                  alt="YuBooks"
+                  loading="eager"
+                  decoding="sync"
+                  className="w-8 h-8 object-contain select-none pointer-events-none drop-shadow-sm"
+                />
+              </div>
+              <h1 className="font-display font-bold text-xl text-gray-900 dark:text-white tracking-tight leading-none whitespace-nowrap">
+                YuBooks
+              </h1>
+            </div>
 
-        {/* Header Actions */}
-        <div className="flex items-center gap-1.5">
-          {/* Search Toggle Button */}
-          <button
-            id="search-toggle-button"
-            onClick={() => {
-              setShowSearch(!showSearch);
-              if (showSearch) setSearchQuery('');
-            }}
-            className="p-2.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 transition-all duration-300 relative"
-            style={{
-              background: showSearch ? 'rgba(128, 128, 128, 0.14)' : 'transparent',
-            }}
-            title="Pesquisar livros"
-          >
-            <Search className="w-5 h-5 stroke-[1.5]" />
-          </button>
-
-          {/* Sort Dropdown Selector */}
-          <div className="relative">
-            <button
-              id="sort-menu-button"
-              onClick={() => setShowSortDropdown(!showSortDropdown)}
-              className="p-2.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 border border-transparent transition-all duration-300"
-              style={{
-                background: showSortDropdown ? 'rgba(128, 128, 128, 0.14)' : 'transparent',
-              }}
-              title="Ordenar biblioteca"
-            >
-              <SlidersHorizontal className="w-5 h-5 stroke-[1.5]" />
-            </button>
-            
-            {showSortDropdown && (
-              <>
-                <div className="fixed inset-0 z-10" onClick={() => setShowSortDropdown(false)} />
-                <div className="absolute right-0 mt-2 w-56 rounded-2xl liquid-glass border border-white/25 z-20 shadow-2xl overflow-hidden p-2 animate-scale-up">
-                  <p className="text-[10px] text-gray-400 uppercase tracking-wider font-mono px-3 py-1.5 border-b border-white/5">Ordenar por</p>
-                  <div className="flex flex-col gap-0.5 mt-1">
-                    {[
-                      { value: 'title', label: 'Nome do Livro' },
-                      { value: 'author', label: 'Autor' },
-                      { value: 'importDate', label: 'Data de Importação' },
-                      { value: 'lastReadDate', label: 'Última Leitura' },
-                      { value: 'totalPages', label: 'Total de Páginas' },
-                      { value: 'fileSizeNum', label: 'Tamanho do Arquivo' }
-                    ].map((opt) => (
-                      <button
-                        key={opt.value}
-                        onClick={() => {
-                          setSortBy(opt.value as SortOption);
-                          setShowSortDropdown(false);
-                        }}
-                        className={`w-full text-left px-3 py-2.5 rounded-xl text-xs transition-all ${
-                          sortBy === opt.value 
-                            ? 'font-medium text-white' 
-                            : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5'
-                        }`}
-                        style={{
-                          backgroundColor: sortBy === opt.value ? accentColor : 'transparent'
-                        }}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* 2. Instant Search Bar overlay */}
-      {showSearch && (
-        <div className="mb-6 animate-fade-in">
-          <div className="liquid-glass rounded-2xl p-2 flex items-center gap-3 border border-white/10">
-            <Search className="w-5 h-5 text-gray-400 ml-2 flex-shrink-0" />
-            <input 
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Pesquisar por título, autor, conteúdo do PDF, anotações..."
-              className="w-full bg-transparent border-none text-base text-gray-800 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-0"
-              autoFocus
-            />
-            {searchQuery && (
-              <button 
-                onClick={() => setSearchQuery('')}
-                className="p-1.5 hover:bg-white/10 rounded-full text-gray-400 text-xs transition"
+            {/* Header Actions */}
+            <div className="app-fixed-header-item flex items-center gap-1">
+              {/* Search Toggle Button */}
+              <button
+                id="search-toggle-button"
+                onClick={() => {
+                  setShowSearch((prev) => {
+                    const next = !prev;
+                    if (prev) setSearchQuery('');
+                    return next;
+                  });
+                }}
+                className="p-2.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 transition-all duration-300 relative"
+                style={{
+                  background: showSearch ? 'rgba(128, 128, 128, 0.14)' : 'transparent',
+                }}
+                title="Pesquisar livros"
               >
-                Limpar
+                <Search className="w-5 h-5 stroke-[1.65]" />
               </button>
-            )}
+
+              {/* Sort Dropdown Selector */}
+              <div ref={sortMenuRef} className="relative">
+                <button
+                  id="sort-menu-button"
+                  onClick={() => setShowSortDropdown((prev) => !prev)}
+                  className="p-2.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10 text-gray-700 dark:text-gray-300 border border-transparent transition-all duration-300"
+                  style={{
+                    background: showSortDropdown ? 'rgba(128, 128, 128, 0.14)' : 'transparent',
+                  }}
+                  title="Ordenar biblioteca"
+                >
+                  <SlidersHorizontal className="w-5 h-5 stroke-[1.65]" />
+                </button>
+                
+                {showSortDropdown && (
+                  <div className="absolute right-0 mt-2 w-56 rounded-2xl liquid-glass border border-black/10 dark:border-white/20 z-30 shadow-2xl overflow-hidden p-2 animate-scale-up">
+                    <p className="text-[10px] text-gray-500 dark:text-gray-400 uppercase tracking-wider font-mono px-3 py-1.5 border-b border-black/[0.06] dark:border-white/10">Ordenar por</p>
+                    <div className="flex flex-col gap-0.5 mt-1">
+                      {[
+                        { value: 'title', label: 'Nome do Livro' },
+                        { value: 'author', label: 'Autor' },
+                        { value: 'importDate', label: 'Data de Importação' },
+                        { value: 'lastReadDate', label: 'Última Leitura' },
+                        { value: 'totalPages', label: 'Total de Páginas' },
+                        { value: 'fileSizeNum', label: 'Tamanho do Arquivo' }
+                      ].map((opt) => (
+                        <button
+                          key={opt.value}
+                          onClick={() => {
+                            setSortBy(opt.value as SortOption);
+                            setShowSortDropdown(false);
+                          }}
+                          className={`w-full text-left px-3 py-2.5 rounded-xl text-xs transition-all ${
+                            sortBy === opt.value 
+                              ? 'font-medium text-white' 
+                              : 'text-gray-700 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
+                          }`}
+                          style={{
+                            backgroundColor: sortBy === opt.value ? accentColor : 'transparent'
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
-          {searchQuery && (
-            <p className="text-xs text-gray-500 font-mono mt-1.5 ml-2">
-              Encontrados {filteredAndSortedBooks.length} livro(s) com "{searchQuery}"
-            </p>
+
+          {/* 2. Instant Search Bar overlay */}
+          {showSearch && (
+            <div className="app-fixed-header-item mt-3 mb-1 animate-fade-in">
+              <div className="liquid-glass rounded-2xl p-1.5 flex items-center gap-2.5 border border-black/[0.08] dark:border-white/10">
+                <Search className="w-4 h-4 text-gray-400 ml-2 flex-shrink-0" />
+                <input 
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Pesquisar título, autor, conteúdo..."
+                  className="w-full bg-transparent border-none text-base text-gray-800 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-0 py-1"
+                  autoFocus
+                />
+                {searchQuery && (
+                  <button 
+                    onClick={() => setSearchQuery('')}
+                    className="px-2 py-1 hover:bg-black/5 dark:hover:bg-white/10 rounded-full text-gray-400 text-xs transition"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+              {searchQuery && (
+                <p className="text-[11px] text-gray-500 font-mono mt-1 ml-2">
+                  {filteredAndSortedBooks.length} livro(s) encontrado(s)
+                </p>
+              )}
+            </div>
           )}
         </div>
-      )}
+      </header>
 
-      {/* 3. Horizontal Categories Filter Tabs */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar mb-8 pb-1 scroll-smooth">
-        {[
-          { id: 'all', label: 'Biblioteca', icon: BookOpen },
-          { id: 'favorites', label: 'Favoritos', icon: Heart },
-          { id: 'inProgress', label: 'Lendo', icon: Clock },
-          { id: 'completed', label: 'Concluídos', icon: CheckCircle2 },
-          ...collections.map(col => ({ id: col, label: col, icon: Folder }))
-        ].map((tab) => {
-          const Icon = tab.icon;
-          const isSelected = selectedFilter === tab.id;
-          return (
+      <div
+        ref={scrollContainerRef}
+        className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar pt-[calc(4.35rem+env(safe-area-inset-top))] pb-[calc(var(--nav-height,52px)+var(--miniplayer-offset,0px)+32px+env(safe-area-inset-bottom))] px-4 md:px-8 max-w-7xl mx-auto"
+      >
+        {/* 3. Horizontal Categories Filter Tabs (Natural scroll flow — zero scroll jumps) */}
+        <div className="mt-1 mb-4">
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+            {[
+              { id: 'all', label: 'Biblioteca', icon: BookOpen },
+              { id: 'favorites', label: 'Favoritos', icon: Heart },
+              { id: 'inProgress', label: 'Lendo', icon: Clock },
+              { id: 'completed', label: 'Concluídos', icon: CheckCircle2 },
+              ...collections.map(col => ({ id: col, label: col, icon: Folder }))
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const isSelected = selectedFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  onClick={() => setSelectedFilter(tab.id)}
+                  className={`liquid-glass flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-medium whitespace-nowrap transition-colors duration-200 focus:outline-none active:scale-95 ${
+                    isSelected
+                      ? 'text-white'
+                      : 'text-gray-700 dark:text-gray-200 hover:text-gray-950 dark:hover:text-white'
+                  }`}
+                  style={
+                    isSelected
+                      ? {
+                          backgroundColor: `${accentColor}cc`,
+                          backgroundImage: 'linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.02) 100%)',
+                          borderColor: `${accentColor}`,
+                          boxShadow: 'none',
+                        }
+                      : { boxShadow: 'none' }
+                  }
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+            
+            {/* Create new collection button */}
             <button
-              key={tab.id}
-              onClick={() => setSelectedFilter(tab.id)}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-300 border focus:outline-none ${
-                isSelected
-                  ? 'text-white border-transparent'
-                  : 'bg-black/[0.04] dark:bg-white/5 text-gray-700 dark:text-gray-200 border-black/[0.08] dark:border-white/[0.08]'
-              }`}
-              style={{
-                backgroundColor: isSelected ? accentColor : undefined,
-                boxShadow: isSelected ? `0 4px 12px ${accentColor}30` : 'none'
-              }}
+              onClick={() => setShowNewCollectionModal(true)}
+              className="liquid-glass flex items-center justify-center p-2 rounded-full transition focus:outline-none flex-shrink-0 active:scale-95"
+              style={{ boxShadow: 'none' }}
+              title="Nova Coleção"
             >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{tab.label}</span>
+              <Plus className="w-3.5 h-3.5 text-gray-600 dark:text-gray-300" />
             </button>
+          </div>
+        </div>
+
+      {/* 3.5 Minimal "Continuar Lendo" Card — strictly shows the actual last opened/read book */}
+      {selectedFilter === 'all' && !searchQuery.trim() && books.length > 0 && (() => {
+        let continueBook: Book | undefined;
+
+        // 1. Primary source of truth: explicit last opened book id
+        if (lastOpenedBookId) {
+          continueBook = books.find((b) => b.id === lastOpenedBookId);
+        }
+
+        // 2. Fallback strictly among books that were actually started/read (sorted by latest lastReadDate)
+        if (!continueBook) {
+          const startedBooks = books.filter(
+            (b) =>
+              b.status === 'Em Andamento' ||
+              b.status === 'Concluído' ||
+              b.currentPage > 1 ||
+              b.progress > 0
           );
-        })}
-        
-        {/* Create new collection button */}
-        <button
-          onClick={() => setShowNewCollectionModal(true)}
-          className="flex items-center justify-center p-2.5 rounded-full border border-dashed border-gray-400 dark:border-gray-500 hover:border-gray-800 dark:hover:border-white hover:bg-black/5 dark:hover:bg-white/5 transition focus:outline-none"
-          title="Nova Coleção"
-        >
-          <Plus className="w-3.5 h-3.5 text-gray-500 dark:text-gray-400" />
-        </button>
-      </div>
+          if (startedBooks.length > 0) {
+            continueBook = startedBooks.reduce((latest, curr) =>
+              (curr.lastReadDate || '') > (latest.lastReadDate || '') ? curr : latest
+            );
+          }
+        }
+
+        // 3. Never fall back to first, pinned, or newly imported unread books
+        if (!continueBook) return null;
+
+        const isPlayingContinue =
+          audioState.activeAudioBook?.id === continueBook.id && audioState.isPlaying;
+        const pct = Math.max(0, Math.min(100, continueBook.progress || 0));
+        const savedPage = Math.max(1, Math.min(continueBook.totalPages || 1, continueBook.currentPage || 1));
+
+        return (
+          <div className="mb-6">
+            <div className="liquid-glass rounded-3xl p-3.5 flex items-center gap-4">
+              {/* Book Cover */}
+              <button
+                type="button"
+                onClick={() => onOpenBook(continueBook!)}
+                className="relative w-[72px] h-[106px] rounded-2xl overflow-hidden flex-shrink-0 shadow-lg active:scale-95 transition-transform bg-black/10 dark:bg-white/5"
+                title={`Abrir ${continueBook.title}`}
+              >
+                {continueBook.coverImage ? (
+                  <img
+                    src={continueBook.coverImage}
+                    alt={continueBook.title}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <>
+                    <div className={`absolute inset-0 bg-gradient-to-br ${continueBook.coverColor} opacity-95`} />
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <span className="text-3xl select-none">{continueBook.coverEmoji}</span>
+                    </div>
+                  </>
+                )}
+                <div className="absolute inset-0 bg-gradient-to-tr from-transparent via-white/5 to-white/20 pointer-events-none" />
+              </button>
+
+              {/* Details + Progress + Controls */}
+              <div className="flex-1 min-w-0 flex flex-col justify-center gap-2">
+                <div>
+                  <p
+                    className="text-[10px] font-semibold uppercase tracking-[0.14em] leading-none mb-1.5"
+                    style={{ color: accentColor }}
+                  >
+                    Continuar lendo
+                  </p>
+                  <h2 className="font-display font-bold text-base text-gray-900 dark:text-white truncate leading-tight">
+                    {continueBook.title}
+                  </h2>
+                  <p className="text-xs text-gray-500 dark:text-white/55 truncate mt-0.5">
+                    {continueBook.author ? `${continueBook.author} · ` : ''}
+                    Pág. {savedPage} · {pct}%
+                  </p>
+                </div>
+
+                {/* Progress Bar */}
+                <div className="w-full h-1 rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all duration-500"
+                    style={{
+                      width: `${Math.max(pct, pct === 0 ? 0 : 2)}%`,
+                      backgroundColor: accentColor,
+                    }}
+                  />
+                </div>
+
+                {/* Actions: Circular Play (opens book + starts TTS immediately) + "Ler" (opens book only) */}
+                <div className="flex items-center gap-2.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const savedPos = loadTtsPosition(continueBook!.id);
+                      const targetPage =
+                        savedPos && savedPos.page >= 1 && savedPos.page <= (continueBook!.totalPages || 1)
+                          ? savedPos.page
+                          : savedPage;
+                      const targetSentence =
+                        savedPos && savedPos.page === targetPage ? savedPos.sentenceIndex : 0;
+
+                      // Trigger audio synchronously within the user gesture for iOS Safari unlock
+                      if (
+                        audioState.activeAudioBook?.id === continueBook!.id &&
+                        audioState.isPlaying
+                      ) {
+                        audioActions.pause();
+                        return;
+                      }
+
+                      if (audioState.activeAudioBook?.id === continueBook!.id) {
+                        audioActions.play();
+                      } else {
+                        audioActions.playBook(continueBook!, targetPage, targetSentence);
+                      }
+
+                      onOpenBook({
+                        ...continueBook!,
+                        currentPage: targetPage,
+                      });
+                    }}
+                    aria-label={isPlayingContinue ? 'Pausar narração' : 'Ouvir e abrir livro'}
+                    className="w-9 h-9 rounded-full text-white flex items-center justify-center flex-shrink-0 shadow-md active:scale-95 transition"
+                    style={{
+                      backgroundColor: accentColor,
+                      boxShadow: `0 4px 12px ${accentColor}40`,
+                    }}
+                  >
+                    {isPlayingContinue ? (
+                      <Pause className="w-4 h-4 fill-current" />
+                    ) : (
+                      <Play className="w-4 h-4 fill-current ml-0.5" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenBook(continueBook!)}
+                    className="liquid-glass-btn flex items-center gap-1.5 px-4 h-9 rounded-full text-xs font-semibold text-gray-900 dark:text-white hover:opacity-90"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" style={{ color: accentColor }} />
+                    <span>Ler</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 4. Shelf / Books Grid Layout */}
       {filteredAndSortedBooks.length === 0 ? (
@@ -941,8 +1137,8 @@ const Library = React.memo(function Library({
 
       {/* 7. New Collection Modal */}
       {showNewCollectionModal && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/40 backdrop-blur-md">
-          <div className="liquid-glass rounded-3xl p-6 w-full max-w-sm border border-white/20 animate-scale-up">
+        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/40" onClick={() => setShowNewCollectionModal(false)}>
+          <div className="liquid-glass rounded-3xl p-6 w-full max-w-sm border border-black/10 dark:border-white/20 animate-scale-up" onClick={(e) => e.stopPropagation()}>
             <h3 className="font-display font-semibold text-lg text-gray-900 dark:text-white mb-1">Nova Coleção</h3>
             <p className="text-xs text-gray-500 dark:text-gray-400 mb-4">Crie uma pasta personalizada para organizar seus eBooks.</p>
             
@@ -986,7 +1182,7 @@ const Library = React.memo(function Library({
 
       {/* 8. Book Info Metadata Modal */}
       {liveInfoBook && (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/40 backdrop-blur-md" onClick={() => setSelectedInfoBook(null)}>
+        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-black/40" onClick={() => setSelectedInfoBook(null)}>
           <div className="liquid-glass rounded-3xl p-6 w-full max-w-md border border-black/10 dark:border-white/20 animate-scale-up" onClick={(e) => e.stopPropagation()}>
             <div className="flex justify-between items-start mb-4">
               <h3 className="font-display font-semibold text-lg text-gray-900 dark:text-white">Ficha de Metadados</h3>
@@ -1054,14 +1250,6 @@ const Library = React.memo(function Library({
                 <p className="text-gray-900 dark:text-white font-medium mt-0.5">{new Date(liveInfoBook.lastReadDate).toLocaleDateString()}</p>
               </div>
             </div>
-            
-            <button
-              onClick={() => setSelectedInfoBook(null)}
-              className="w-full mt-6 py-2.5 rounded-xl text-xs font-semibold text-white text-center transition hover:brightness-110"
-              style={{ backgroundColor: accentColor }}
-            >
-              Fechar Detalhes
-            </button>
           </div>
         </div>
       )}
@@ -1077,7 +1265,7 @@ const Library = React.memo(function Library({
       />
 
       {isImporting && (
-        <div className="fixed inset-0 z-[80] bg-black/75 backdrop-blur-lg flex flex-col items-center justify-center p-6 text-center select-none animate-fade-in">
+        <div className="fixed inset-0 z-[80] bg-black/75 flex flex-col items-center justify-center p-6 text-center select-none animate-fade-in">
           <div
             className="p-5 rounded-3xl text-white mb-5 animate-pulse flex items-center justify-center border border-white/10"
             style={{
@@ -1097,6 +1285,7 @@ const Library = React.memo(function Library({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 });

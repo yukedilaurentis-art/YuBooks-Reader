@@ -11,7 +11,11 @@ export interface NeuralVoiceInfo {
   id: string;
   name: string;
   lang: string;
-  gender?: string;
+}
+
+export interface PronunciationRuleLike {
+  original: string;
+  replaced: string;
 }
 
 export interface CapacitorTtsVoice {
@@ -92,18 +96,66 @@ export const LOCAL_MALE_VOICE_URI = 'local:male';
 export const LOCAL_FEMALE_VOICE_URI = 'local:female';
 export const DEFAULT_NEURAL_VOICE_ID = 'pt-BR-AntonioNeural';
 export const DEFAULT_BACKGROUND_VOICE_URI = `neural:${DEFAULT_NEURAL_VOICE_ID}`;
-export const TTS_VOICE_MIGRATION_KEY = 'yubooks_tts_voice_migrated_antonio_v2';
+export const TTS_VOICE_MIGRATION_KEY = 'yubooks_tts_voice_migrated_edge3_v1';
 
 export const FALLBACK_NEURAL_VOICES: NeuralVoiceInfo[] = [
-  { id: 'pt-BR-AntonioNeural', name: 'Antonio', lang: 'pt-BR', gender: 'Male' },
-  { id: 'pt-BR-FranciscaNeural', name: 'Francisca', lang: 'pt-BR', gender: 'Female' },
-  { id: 'pt-BR-ThalitaMultilingualNeural', name: 'Thalita', lang: 'pt-BR', gender: 'Female' },
-  { id: 'pt-PT-DuarteNeural', name: 'Duarte', lang: 'pt-PT', gender: 'Male' },
-  { id: 'pt-PT-RaquelNeural', name: 'Raquel', lang: 'pt-PT', gender: 'Female' },
-  { id: 'en-US-GuyNeural', name: 'Guy', lang: 'en-US', gender: 'Male' },
-  { id: 'en-US-JennyNeural', name: 'Jenny', lang: 'en-US', gender: 'Female' },
-  { id: 'es-ES-ElviraNeural', name: 'Elvira', lang: 'es-ES', gender: 'Female' },
+  { id: 'pt-BR-AntonioNeural', name: 'Antônio', lang: 'pt-BR' },
+  { id: 'pt-BR-FranciscaNeural', name: 'Francisca', lang: 'pt-BR' },
+  { id: 'pt-BR-ThalitaMultilingualNeural', name: 'Thalita', lang: 'pt-BR' },
 ];
+
+export const ALLOWED_EDGE_VOICE_IDS = new Set<string>(
+  FALLBACK_NEURAL_VOICES.map((v) => v.id)
+);
+
+export function isAllowedEdgeVoiceId(id: string | null | undefined): id is string {
+  return Boolean(id && ALLOWED_EDGE_VOICE_IDS.has(id));
+}
+
+export function normalizeToEdgeVoiceId(uriOrId: string | null | undefined): string {
+  if (!uriOrId) return DEFAULT_NEURAL_VOICE_ID;
+  const raw = uriOrId.startsWith('neural:') ? uriOrId.slice('neural:'.length) : uriOrId;
+  if (ALLOWED_EDGE_VOICE_IDS.has(raw)) return raw;
+  return DEFAULT_NEURAL_VOICE_ID;
+}
+
+export function normalizeToEdgeVoiceUri(uriOrId: string | null | undefined): string {
+  return `neural:${normalizeToEdgeVoiceId(uriOrId)}`;
+}
+
+export function getEdgeVoiceLabel(uriOrId: string | null | undefined): string {
+  const id = normalizeToEdgeVoiceId(uriOrId);
+  return FALLBACK_NEURAL_VOICES.find((v) => v.id === id)?.name || 'Antônio';
+}
+
+export function applyPronunciationRulesToText(
+  text: string,
+  rules?: PronunciationRuleLike[]
+): string {
+  let processed = text;
+  if (!rules || rules.length === 0) return processed;
+  for (const rule of rules) {
+    if (rule.original && rule.replaced) {
+      try {
+        const escaped = rule.original.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+        const regex = new RegExp(`\\b${escaped}\\b`, 'gi');
+        processed = processed.replace(regex, rule.replaced);
+      } catch {
+        processed = processed.split(rule.original).join(rule.replaced);
+      }
+    }
+  }
+  return processed;
+}
+
+export function computePronunciationSignature(rules?: PronunciationRuleLike[]): string {
+  if (!rules || rules.length === 0) return 'none';
+  return rules
+    .filter((r) => r && r.original && r.replaced)
+    .map((r) => `${r.original.toLowerCase()}=>${r.replaced}`)
+    .sort()
+    .join('|') || 'none';
+}
 
 export function isLocalPresetVoiceUri(uri: string | null | undefined): boolean {
   return uri === LOCAL_MALE_VOICE_URI || uri === LOCAL_FEMALE_VOICE_URI;
@@ -116,18 +168,15 @@ export function getLocalPresetGender(uri: string | null | undefined): 'male' | '
 }
 
 /**
- * Returns true when using a background-capable neural MP3 voice served by /api/tts.
- * Empty/unset URI defaults to DEFAULT_BACKGROUND_VOICE_URI so background playback
- * works reliably on iOS Safari / standalone Web Apps.
+ * Always returns true so the app strictly uses Microsoft Edge TTS voices
+ * (Antônio, Francisca, Thalita) and never substitutes browser speechSynthesis.
  */
-export function isNeuralVoiceUri(uri: string | null | undefined): boolean {
-  return !uri || uri.startsWith('neural:');
+export function isNeuralVoiceUri(_uri: string | null | undefined): boolean {
+  return true;
 }
 
 export function extractNeuralVoiceId(uri: string | null | undefined): string {
-  if (uri && uri.startsWith('neural:')) return uri.slice('neural:'.length) || DEFAULT_NEURAL_VOICE_ID;
-  if (uri === LOCAL_MALE_VOICE_URI) return 'pt-BR-AntonioNeural';
-  return DEFAULT_NEURAL_VOICE_ID;
+  return normalizeToEdgeVoiceId(uri);
 }
 
 const NOVELTY_VOICE_TOKENS = [
@@ -247,7 +296,18 @@ export async function fetchTtsVoicesFromServer(): Promise<NeuralVoiceInfo[]> {
     if (!res.ok) return FALLBACK_NEURAL_VOICES;
     const data = await res.json();
     if (Array.isArray(data?.voices) && data.voices.length > 0) {
-      return data.voices;
+      const filtered: NeuralVoiceInfo[] = [];
+      for (const fallback of FALLBACK_NEURAL_VOICES) {
+        const match = data.voices.find((v: any) => v?.id === fallback.id);
+        if (match) {
+          filtered.push({
+            id: fallback.id,
+            name: fallback.name,
+            lang: typeof match.lang === 'string' && match.lang ? match.lang : fallback.lang,
+          });
+        }
+      }
+      if (filtered.length > 0) return filtered;
     }
     return FALLBACK_NEURAL_VOICES;
   } catch {
@@ -260,8 +320,11 @@ export async function fetchTtsAudioBlob(
   voiceId: string,
   pitch: number,
   signal?: AbortSignal,
-  timeoutMs = 14000
+  timeoutMs = 21000,
+  rate = 1.0,
+  priority: 'live' | 'prefetch' = 'live'
 ): Promise<Blob> {
+  const safeVoiceId = normalizeToEdgeVoiceId(voiceId);
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   const onExternalAbort = () => controller.abort();
@@ -279,19 +342,35 @@ export async function fetchTtsAudioBlob(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text,
-        voice: voiceId || DEFAULT_NEURAL_VOICE_ID,
-        pitch,
+        voice: safeVoiceId,
+        pitch: Number.isFinite(pitch) ? pitch : 1.0,
+        rate: Number.isFinite(rate) ? rate : 1.0,
+        priority,
       }),
       signal: controller.signal,
     });
 
     if (!res.ok) {
-      throw new Error(`TTS HTTP ${res.status}`);
+      let serverMsg = '';
+      try {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = await res.json();
+          if (typeof data?.error === 'string') serverMsg = data.error;
+        } else {
+          const txt = await res.text();
+          if (txt && txt.length < 240) serverMsg = txt;
+        }
+      } catch {
+        // Ignore parse errors
+      }
+      throw new Error(serverMsg || `Falha ao gerar áudio com ${getEdgeVoiceLabel(safeVoiceId)} (HTTP ${res.status}).`);
     }
 
     const blob = await res.blob();
-    if (!blob || blob.size === 0) {
-      throw new Error('TTS returned empty audio blob');
+    const mime = (blob?.type || '').toLowerCase();
+    if (!blob || blob.size < 256 || mime.includes('json') || mime.includes('html') || mime.includes('text/')) {
+      throw new Error(`Áudio inválido retornado para ${getEdgeVoiceLabel(safeVoiceId)}.`);
     }
     return blob;
   } finally {

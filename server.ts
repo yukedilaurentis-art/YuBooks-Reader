@@ -1,10 +1,24 @@
 import express from "express";
 import path from "path";
+import dnsSync from "node:dns";
+import dns from "node:dns/promises";
+import net from "node:net";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import dotenv from "dotenv";
+import {
+  getTelegramBookCover,
+  isTelegramConfigured,
+  searchTelegramChannelBooks,
+  streamTelegramBookFile,
+  TelegramConfigError,
+  handleTelegramSendCode,
+  handleTelegramSignIn,
+  handleTelegramSaveSession,
+} from "./server/telegramLibrary";
 
+dnsSync.setDefaultResultOrder("ipv4first");
 dotenv.config();
 
 const app = express();
@@ -17,23 +31,20 @@ app.use((_req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
   res.header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, Origin, X-Requested-With");
+  res.header("Access-Control-Expose-Headers", "Content-Disposition, Content-Type, Content-Length");
   if (_req.method === "OPTIONS") {
     return res.sendStatus(200);
   }
   next();
 });
 
-// Neural voices list for Background Web App Audio TTS
+// Fixed Microsoft Edge TTS neural voices (no gender tags, no substitution)
 const CURATED_NEURAL_VOICES = [
-  { id: "pt-BR-AntonioNeural", name: "Antonio", lang: "pt-BR", gender: "Male" },
-  { id: "pt-BR-FranciscaNeural", name: "Francisca", lang: "pt-BR", gender: "Female" },
-  { id: "pt-BR-ThalitaMultilingualNeural", name: "Thalita", lang: "pt-BR", gender: "Female" },
-  { id: "pt-PT-DuarteNeural", name: "Duarte", lang: "pt-PT", gender: "Male" },
-  { id: "pt-PT-RaquelNeural", name: "Raquel", lang: "pt-PT", gender: "Female" },
-  { id: "en-US-GuyNeural", name: "Guy", lang: "en-US", gender: "Male" },
-  { id: "en-US-JennyNeural", name: "Jenny", lang: "en-US", gender: "Female" },
-  { id: "es-ES-ElviraNeural", name: "Elvira", lang: "es-ES", gender: "Female" },
+  { id: "pt-BR-AntonioNeural", name: "Antônio", lang: "pt-BR" },
+  { id: "pt-BR-FranciscaNeural", name: "Francisca", lang: "pt-BR" },
+  { id: "pt-BR-ThalitaMultilingualNeural", name: "Thalita", lang: "pt-BR" },
 ];
+const ALLOWED_EDGE_VOICE_IDS = new Set(CURATED_NEURAL_VOICES.map((v) => v.id));
 
 // Fast in-memory cache for legal/open book search results (10 min TTL)
 interface ServerBookResult {
@@ -43,10 +54,145 @@ interface ServerBookResult {
   format: string;
   source: string;
   url: string;
+  downloadUrl?: string;
+  downloadExt?: string;
   coverUrl?: string;
   year?: number;
   language?: string;
   directAccess?: boolean;
+}
+
+const ALLOWED_EBOOK_HOST_SUFFIXES = [
+  "gutenberg.org",
+  "gutendex.com",
+  "archive.org",
+  "openlibrary.org",
+  "oceanofpdf.com",
+  "standardebooks.org",
+];
+
+function isAllowedEbookHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  return ALLOWED_EBOOK_HOST_SUFFIXES.some(
+    (suffix) => host === suffix || host.endsWith(`.${suffix}`)
+  );
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  let normalized = ip.toLowerCase();
+  if (normalized.startsWith("::ffff:")) {
+    normalized = normalized.slice(7);
+  }
+  const ipVersion = net.isIP(normalized);
+  if (ipVersion === 4) {
+    const parts = normalized.split(".").map((n) => parseInt(n, 10));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (ipVersion === 6) {
+    if (normalized === "::" || normalized === "::1") return true;
+    if (normalized.startsWith("fe80:") || normalized.startsWith("fc") || normalized.startsWith("fd")) {
+      return true;
+    }
+    if (normalized.startsWith("ff")) return true;
+    return false;
+  }
+  return true;
+}
+
+async function assertSafeEbookUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Protocolo de URL não permitido.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Credenciais na URL não são permitidas.");
+  }
+  if (!isAllowedEbookHostname(parsed.hostname)) {
+    throw new Error("Domínio não autorizado para download direto.");
+  }
+  if (net.isIP(parsed.hostname)) {
+    if (isPrivateOrReservedIp(parsed.hostname)) {
+      throw new Error("Endereço IP não permitido.");
+    }
+  } else {
+    const records = await dns.lookup(parsed.hostname, { all: true });
+    if (!records || records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
+      throw new Error("Endereço de destino inválido.");
+    }
+  }
+  return parsed;
+}
+
+async function fetchSafeWithRedirects(
+  rawUrl: string,
+  timeoutMs: number,
+  headers: Record<string, string> = {}
+): Promise<{ response: Response; finalUrl: string }> {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop < 6; hop++) {
+    const safeUrl = await assertSafeEbookUrl(currentUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(safeUrl.toString(), {
+        signal: controller.signal,
+        redirect: "manual",
+        headers: {
+          "User-Agent": "YuBooksReader/1.0",
+          ...headers,
+        },
+      });
+      clearTimeout(timer);
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) {
+          throw new Error("Redirecionamento inválido.");
+        }
+        currentUrl = new URL(location, safeUrl).toString();
+        continue;
+      }
+
+      return { response, finalUrl: safeUrl.toString() };
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
+    }
+  }
+  throw new Error("Excesso de redirecionamentos ao baixar o livro.");
+}
+
+function inferExtFromUrl(urlStr: string): string | undefined {
+  const lower = urlStr.toLowerCase().split("?")[0].split("#")[0];
+  if (lower.endsWith(".epub") || lower.includes(".epub.") || lower.includes("epub3")) return "epub";
+  if (lower.endsWith(".pdf")) return "pdf";
+  if (lower.endsWith(".txt")) return "txt";
+  if (lower.endsWith(".docx")) return "docx";
+  if (lower.endsWith(".mobi")) return "mobi";
+  if (lower.endsWith(".azw3")) return "azw3";
+  return undefined;
+}
+
+function sanitizeDownloadFilename(rawName: string, fallbackExt = "epub"): string {
+  const base = rawName
+    .replace(/[/\\?%*:|"<>]/g, "_")
+    .replace(/[^\w.\- ()\u00C0-\u024F]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  if (!base) return `livro.${fallbackExt}`;
+  if (/\.(epub|pdf|txt|docx|mobi|azw3)$/i.test(base)) return base;
+  return `${base}.${fallbackExt}`;
 }
 
 const bookSearchCache = new Map<string, { expiresAt: number; results: ServerBookResult[] }>();
@@ -67,6 +213,244 @@ async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<any
   } finally {
     clearTimeout(timer);
   }
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function stripHtmlTags(input: string): string {
+  return decodeHtmlEntities(input.replace(/<[^>]+>/g, " "));
+}
+
+async function searchOceanOfPdf(rawQuery: string, timeoutMs: number): Promise<ServerBookResult[]> {
+  const encoded = encodeURIComponent(rawQuery);
+  const searchUrl = `https://oceanofpdf.com/?s=${encoded}`;
+  const parsed: ServerBookResult[] = [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(searchUrl, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,pt-BR;q=0.8",
+      },
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const articleRegex = /<article\b[^>]*>([\s\S]*?)<\/article>/gi;
+      let match: RegExpExecArray | null;
+      let idx = 0;
+      while ((match = articleRegex.exec(html)) !== null && idx < 12) {
+        const block = match[1];
+        const linkMatch =
+          /<h[1-4][^>]*class="[^"]*entry-title[^"]*"[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(
+            block
+          ) || /<a[^>]*rel="bookmark"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(block);
+        if (!linkMatch) continue;
+
+        const postUrl = linkMatch[1].trim();
+        const rawTitle = stripHtmlTags(linkMatch[2]);
+        if (!postUrl || !rawTitle) continue;
+
+        const cleanTitle = rawTitle
+          .replace(/^\[(?:PDF|EPUB|MOBI|AZW3|PDF\/EPUB)\]\s*/i, "")
+          .replace(/\s+Download$/i, "")
+          .trim();
+
+        let author = "Ocean of PDF";
+        const byMatch = /\bby\s+([A-Z][^–—|\n<]{2,50})$/i.exec(cleanTitle);
+        if (byMatch?.[1]) {
+          author = byMatch[1].trim();
+        } else {
+          const authorMeta = /Author[:\s]*<[^>]*>([^<]+)</i.exec(block);
+          if (authorMeta?.[1]) author = stripHtmlTags(authorMeta[1]);
+        }
+
+        const imgMatch = /<img[^>]+(?:data-src|src)="([^"]+)"/i.exec(block);
+        const coverUrl =
+          imgMatch?.[1] && /^https?:\/\//i.test(imgMatch[1]) ? imgMatch[1].trim() : undefined;
+
+        const formats: string[] = [];
+        if (/\bpdf\b/i.test(block)) formats.push("PDF");
+        if (/\bepub\b/i.test(block)) formats.push("EPUB");
+
+        const slugId =
+          postUrl
+            .replace(/^https?:\/\/(?:www\.)?oceanofpdf\.com\/?/i, "")
+            .replace(/[^a-z0-9]+/gi, "-")
+            .slice(0, 48) || String(idx);
+
+        parsed.push({
+          id: `oop-${slugId}-${idx}`,
+          title: cleanTitle,
+          author,
+          format: formats.length > 0 ? formats.join(", ") : "PDF, EPUB",
+          source: "Ocean of PDF",
+          url: postUrl,
+          coverUrl,
+          directAccess: true,
+        });
+        idx += 1;
+      }
+    }
+  } catch {
+    // Fall back to direct OceanofPDF search result when edge/Cloudflare blocks server fetch
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (parsed.length === 0) {
+    const slug = normalizeText(rawQuery).replace(/[^a-z0-9]+/g, "-").slice(0, 40) || "query";
+    parsed.push({
+      id: `oop-direct-${slug}`,
+      title: rawQuery,
+      author: "Busca direta em oceanofpdf.com",
+      format: "PDF, EPUB",
+      source: "Ocean of PDF",
+      url: searchUrl,
+      directAccess: true,
+    });
+  }
+
+  return parsed;
+}
+
+async function searchGutenbergCatalog(rawQuery: string, timeoutMs: number): Promise<ServerBookResult[]> {
+  const encoded = encodeURIComponent(rawQuery);
+  const searchUrl = `https://www.gutenberg.org/ebooks/search/?query=${encoded}`;
+  const results: ServerBookResult[] = [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(searchUrl, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "YuBooksReader/1.0",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+    if (!res.ok) return results;
+    const html = await res.text();
+    const itemRegex = /<li class="booklink">([\s\S]*?)<\/li>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = itemRegex.exec(html)) !== null && results.length < 15) {
+      const block = match[1];
+      const hrefMatch = /href="\/ebooks\/(\d+)"/i.exec(block);
+      const titleMatch = /<span class="title">([\s\S]*?)<\/span>/i.exec(block);
+      if (!hrefMatch?.[1] || !titleMatch?.[1]) continue;
+
+      const bookId = hrefMatch[1];
+      const title = stripHtmlTags(titleMatch[1]);
+      if (!title) continue;
+
+      const authorMatch = /<span class="subtitle">([\s\S]*?)<\/span>/i.exec(block);
+      const author = authorMatch?.[1] ? stripHtmlTags(authorMatch[1]) : "Domínio Público";
+
+      const imgMatch = /<img[^>]+src="([^"]+)"/i.exec(block);
+      let coverUrl: string | undefined;
+      if (imgMatch?.[1]) {
+        const rawSrc = imgMatch[1].trim();
+        coverUrl = rawSrc.startsWith("http")
+          ? rawSrc
+          : `https://www.gutenberg.org${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
+      }
+
+      results.push({
+        id: `pg-${bookId}`,
+        title,
+        author,
+        format: "EPUB, TXT",
+        source: "Project Gutenberg",
+        url: `https://www.gutenberg.org/ebooks/${bookId}`,
+        downloadUrl: `https://www.gutenberg.org/ebooks/${bookId}.epub.images`,
+        downloadExt: "epub",
+        coverUrl,
+        directAccess: true,
+      });
+    }
+  } catch {
+    // Ignore transient Gutenberg errors
+  } finally {
+    clearTimeout(timer);
+  }
+  return results;
+}
+
+async function searchNossaBiblioteca(rawQuery: string, timeoutMs: number): Promise<ServerBookResult[]> {
+  const channelUrl = "https://t.me/NOSSABIBLIOTECABR5";
+  const previewUrl = `https://t.me/s/NOSSABIBLIOTECABR5?q=${encodeURIComponent(rawQuery)}`;
+  const results: ServerBookResult[] = [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(previewUrl, {
+      signal: controller.signal,
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const msgRegex = /<div class="tgme_widget_message_wrap[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/gi;
+      let match: RegExpExecArray | null;
+      let idx = 0;
+      while ((match = msgRegex.exec(html)) !== null && idx < 10) {
+        const block = match[0];
+        const postMatch = /data-post="([^"]+)"/i.exec(block);
+        const textMatch = /<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(block);
+        const docMatch = /<div class="tgme_widget_message_document_title[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(block);
+        const titleText = stripHtmlTags(docMatch?.[1] || textMatch?.[1] || "").slice(0, 120);
+        if (!titleText) continue;
+        const postUrl = postMatch?.[1] ? `https://t.me/${postMatch[1]}` : channelUrl;
+        results.push({
+          id: `tg-nb-${idx}-${normalizeText(titleText).slice(0, 24)}`,
+          title: titleText,
+          author: "Nossa Biblioteca BR",
+          format: /\.pdf\b/i.test(titleText) ? "PDF" : /\.epub\b/i.test(titleText) ? "EPUB" : "EPUB, PDF",
+          source: "Nossa Biblioteca BR",
+          url: postUrl,
+          language: "PT",
+          directAccess: false,
+        });
+        idx += 1;
+      }
+    }
+  } catch {
+    // Fallback to direct Telegram group link below
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (results.length === 0) {
+    const slug = normalizeText(rawQuery).replace(/[^a-z0-9]+/g, "-").slice(0, 40) || "query";
+    results.push({
+      id: `tg-nb-direct-${slug}`,
+      title: rawQuery,
+      author: "Grupo Telegram • NOSSA BIBLIOTECA BR",
+      format: "EPUB, PDF",
+      source: "Nossa Biblioteca BR",
+      url: channelUrl,
+      language: "PT",
+      directAccess: false,
+    });
+  }
+
+  return results;
 }
 
 function normalizeText(value: string): string {
@@ -90,6 +474,7 @@ function scoreBookResult(item: ServerBookResult, normQuery: string): number {
     score += hits * 15;
   }
 
+  if (item.source === "Ocean of PDF") score += 45;
   if (item.language && item.language.toLowerCase().startsWith("pt")) score += 30;
   if (item.directAccess) score += 25;
   if (item.coverUrl) score += 15;
@@ -100,7 +485,7 @@ function scoreBookResult(item: ServerBookResult, normQuery: string): number {
 // In-memory LRU cache & in-flight dedup for synthesized MP3 chunks
 const ttsCache = new Map<string, Buffer>();
 const ttsInFlight = new Map<string, Promise<Buffer>>();
-const MAX_TTS_CACHE_ITEMS = 250;
+const MAX_TTS_CACHE_ITEMS = 600;
 
 function setTtsCache(key: string, buf: Buffer) {
   if (ttsCache.has(key)) {
@@ -112,9 +497,15 @@ function setTtsCache(key: string, buf: Buffer) {
   ttsCache.set(key, buf);
 }
 
-function escapeXmlForSsml(text: string): string {
+function sanitizeSpeakableText(text: string): string {
   return text
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, " ")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u200B-\u200F\uFEFF]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function escapeXmlForSsml(text: string): string {
+  return sanitizeSpeakableText(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -122,60 +513,272 @@ function escapeXmlForSsml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
-async function synthesizeWithEdgeTts(text: string, voice: string, pitchPct: number): Promise<Buffer> {
-  const tts = new MsEdgeTTS({ connectionTimeoutMs: 8000, synthesisTimeoutMs: 12000 });
-  const pitchStr = `${pitchPct >= 0 ? "+" : ""}${pitchPct}%`;
+function buildEdgeSsml(
+  text: string,
+  voice: string,
+  ratePct: number,
+  pitchPct: number
+): string {
   const safeText = escapeXmlForSsml(text);
+  const voiceLocale = /^([a-z]{2,3}-[A-Z]{2})/.exec(voice)?.[1] || "pt-BR";
+  const attrs: string[] = [];
+  if (ratePct !== 0) {
+    attrs.push(`rate="${ratePct >= 0 ? "+" : ""}${ratePct}%"`);
+  }
+  // pt-BR-AntonioNeural closes the Edge TTS stream when a pitch attribute is sent in SSML
+  if (pitchPct !== 0 && voice !== "pt-BR-AntonioNeural") {
+    attrs.push(`pitch="${pitchPct >= 0 ? "+" : ""}${pitchPct}%"`);
+  }
+  const inner =
+    attrs.length > 0
+      ? `<prosody ${attrs.join(" ")}>${safeText}</prosody>`
+      : safeText;
+  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${voiceLocale}"><voice name="${voice}">${inner}</voice></speak>`;
+}
 
-  try {
-    await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-    const { audioStream } = tts.toStream(safeText, { pitch: pitchStr });
+// Priority semaphore so live user playback never waits behind background prefetching
+const MAX_CONCURRENT_EDGE_SOCKETS = 24;
+type EdgePriority = "live" | "prefetch";
+let activeEdgeSockets = 0;
+const edgeLiveWaiters: Array<() => void> = [];
+const edgePrefetchWaiters: Array<() => void> = [];
 
-    return await new Promise<Buffer>((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      const timeout = setTimeout(() => {
-        reject(new Error("Edge TTS synthesis timeout"));
-      }, 12000);
-
-      audioStream.on("data", (chunk: Buffer) => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      });
-      audioStream.on("end", () => {
-        clearTimeout(timeout);
-        const result = Buffer.concat(chunks);
-        if (result.length === 0) {
-          reject(new Error("Edge TTS returned empty audio"));
-        } else {
-          resolve(result);
-        }
-      });
-      audioStream.on("error", (err: Error) => {
-        clearTimeout(timeout);
-        reject(err);
-      });
+async function withEdgeSocketSlot<T>(
+  priority: EdgePriority,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (activeEdgeSockets >= MAX_CONCURRENT_EDGE_SOCKETS) {
+    await new Promise<void>((resolve) => {
+      if (priority === "live") edgeLiveWaiters.push(resolve);
+      else edgePrefetchWaiters.push(resolve);
     });
+  }
+  activeEdgeSockets += 1;
+  try {
+    return await fn();
   } finally {
+    activeEdgeSockets = Math.max(0, activeEdgeSockets - 1);
+    const next = edgeLiveWaiters.shift() || edgePrefetchWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function synthesizeWithEdgeTts(
+  text: string,
+  voice: string,
+  ratePct: number,
+  pitchPct: number,
+  timeoutMs = 8000,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  if (signal?.aborted) {
+    throw new Error("Cancelled");
+  }
+
+  const safeText = sanitizeSpeakableText(text);
+  const tts = new MsEdgeTTS({ connectionTimeoutMs: 4500, synthesisTimeoutMs: timeoutMs });
+  let aborted = false;
+  let activeStream: (NodeJS.ReadableStream & { destroy?: () => void }) | null = null;
+
+  const safeClose = () => {
+    try {
+      activeStream?.destroy?.();
+    } catch {
+      // Ignore stream destroy error
+    }
     try {
       tts.close();
     } catch {
       // Ignore socket cleanup errors
     }
+  };
+
+  const onAbort = () => {
+    aborted = true;
+    safeClose();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    if (aborted) throw new Error("Cancelled");
+
+    // Always use XML-escaped SSML via rawToStream (tts.toStream fails to XML-escape `&`, `<`, `>`
+    // and injects `<prosody>` even for default rate/pitch, causing higher pt-BR-AntonioNeural drops).
+    const { audioStream } = tts.rawToStream(
+      buildEdgeSsml(safeText, voice, ratePct, pitchPct)
+    );
+    activeStream = audioStream;
+
+    return await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let settled = false;
+      const finish = (err?: Error, buf?: Buffer) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        if (err) reject(err);
+        else resolve(buf!);
+      };
+
+      const timeout = setTimeout(() => {
+        safeClose();
+        finish(new Error("Tempo limite excedido ao conectar com o serviço de voz."));
+      }, timeoutMs);
+
+      if (aborted) {
+        finish(new Error("Cancelled"));
+        return;
+      }
+
+      audioStream.on("data", (chunk: Buffer) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      audioStream.on("end", () => {
+        const result = Buffer.concat(chunks);
+        if (result.length < 256) {
+          finish(new Error("O serviço de voz retornou áudio vazio."));
+        } else {
+          finish(undefined, result);
+        }
+      });
+      audioStream.on("error", (err: Error) => {
+        finish(err);
+      });
+      audioStream.once("close", () => {
+        setImmediate(() => {
+          if (!settled) {
+            finish(new Error("Conexão de áudio encerrada antes de concluir a síntese."));
+          }
+        });
+      });
+    });
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    safeClose();
   }
 }
 
-async function synthesizeWithGoogleFallback(text: string, lang: string): Promise<Buffer> {
-  const tl = lang.startsWith("pt") ? "pt-BR" : lang.split("-")[0] || "pt-BR";
-  const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(text.slice(0, 200))}&tl=${encodeURIComponent(tl)}&client=tw-ob`;
-  const response = await fetch(url, {
-    headers: {
-      "User-Agent": "Mozilla/5.0",
-    },
+async function synthesizeWithEdgeTtsRetry(
+  text: string,
+  voice: string,
+  ratePct: number,
+  pitchPct: number,
+  priority: EdgePriority = "live"
+): Promise<Buffer> {
+  // Microsoft's pt-BR-AntonioNeural intermittently closes individual connections mid-stream
+  // after ~2.4s (no turn.end), while healthy turns complete in ~1.5-6.5s.
+  // Staggered parallel capacity with immediate replacement on early failure keeps live playback
+  // fast without starving the Edge socket pool during background prefetching.
+  const isAntonio = voice === "pt-BR-AntonioNeural";
+  const maxAttempts = isAntonio ? (priority === "live" ? 14 : 10) : 5;
+  const maxParallel = isAntonio ? (priority === "live" ? 4 : 2) : (priority === "live" ? 2 : 1);
+  const overallDeadlineMs = isAntonio ? (priority === "live" ? 15000 : 16000) : 12000;
+  const rampDelaysMs = isAntonio
+    ? priority === "live"
+      ? [0, 200, 450, 750]
+      : [0, 400]
+    : [0, 900];
+  const deadline = Date.now() + overallDeadlineMs;
+
+  return await new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    let started = 0;
+    let inFlight = 0;
+    let allowedParallel = 1;
+    let lastError: unknown = null;
+    const controllers: AbortController[] = [];
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const cancelAll = () => {
+      for (const timer of timers) clearTimeout(timer);
+      timers.length = 0;
+      for (const c of controllers) {
+        try {
+          c.abort();
+        } catch {
+          // Ignore abort error
+        }
+      }
+    };
+
+    const pump = () => {
+      if (settled) return;
+      if ((started >= maxAttempts || Date.now() >= deadline) && inFlight === 0) {
+        settled = true;
+        cancelAll();
+        reject(
+          lastError instanceof Error
+            ? lastError
+            : new Error("Falha ao sintetizar áudio com Microsoft Edge TTS.")
+        );
+        return;
+      }
+
+      while (
+        !settled &&
+        started < maxAttempts &&
+        inFlight < allowedParallel &&
+        Date.now() < deadline
+      ) {
+        started += 1;
+        inFlight += 1;
+        const controller = new AbortController();
+        controllers.push(controller);
+        const remainingMs = Math.max(3000, Math.min(8000, deadline - Date.now()));
+
+        withEdgeSocketSlot(priority, () =>
+          synthesizeWithEdgeTts(text, voice, ratePct, pitchPct, remainingMs, controller.signal)
+        ).then(
+          (buf) => {
+            inFlight -= 1;
+            if (settled) return;
+            settled = true;
+            cancelAll();
+            resolve(buf);
+          },
+          (err) => {
+            inFlight -= 1;
+            if (settled) return;
+            if (err?.message !== "Cancelled") {
+              lastError = err;
+            }
+            pump();
+          }
+        );
+      }
+    };
+
+    rampDelaysMs.forEach((delay, idx) => {
+      const targetParallel = Math.min(maxParallel, idx + 1);
+      if (delay === 0) {
+        allowedParallel = Math.max(allowedParallel, targetParallel);
+        pump();
+      } else {
+        timers.push(
+          setTimeout(() => {
+            if (settled) return;
+            allowedParallel = Math.max(allowedParallel, targetParallel);
+            pump();
+          }, delay)
+        );
+      }
+    });
+
+    timers.push(
+      setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          cancelAll();
+          reject(
+            lastError instanceof Error
+              ? lastError
+              : new Error("Tempo esgotado ao gerar áudio com o serviço de voz.")
+          );
+        }
+      }, overallDeadlineMs + 300)
+    );
   });
-  if (!response.ok) {
-    throw new Error(`Fallback TTS HTTP ${response.status}`);
-  }
-  const arrayBuf = await response.arrayBuffer();
-  return Buffer.from(arrayBuf);
 }
 
 // Initialize Gemini SDK with telemetry header
@@ -231,6 +834,78 @@ app.get("/api/tts/voices", (_req, res) => {
   res.json({ voices: CURATED_NEURAL_VOICES });
 });
 
+app.get("/api/telegram/status", (_req, res) => {
+  res.json({ configured: isTelegramConfigured() });
+});
+
+app.post("/api/telegram/auth/send-code", handleTelegramSendCode);
+app.post("/api/telegram/auth/sign-in", handleTelegramSignIn);
+app.post("/api/telegram/auth/save-session", handleTelegramSaveSession);
+
+app.get("/api/telegram/buscar", async (req, res) => {
+  const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  if (rawQuery.length < 2) {
+    return res.json({ results: [] });
+  }
+
+  try {
+    const results = await searchTelegramChannelBooks(rawQuery);
+    return res.json({ results });
+  } catch (err: any) {
+    if (err instanceof TelegramConfigError) {
+      return res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+        results: [],
+      });
+    }
+    console.error("[/api/telegram/buscar] Error:", err?.message || err);
+    return res.status(502).json({
+      error: "Não foi possível consultar o acervo agora. Tente novamente.",
+      results: [],
+    });
+  }
+});
+
+app.get("/api/telegram/capa/:id", async (req, res) => {
+  const idParam = typeof req.params.id === "string" ? req.params.id.trim() : "";
+  if (!/^\d{1,12}$/.test(idParam)) {
+    return res.status(400).json({ error: "Identificador inválido." });
+  }
+  try {
+    const buffer = await getTelegramBookCover(Number(idParam));
+    if (!buffer) {
+      return res.status(404).end();
+    }
+    res.setHeader("Content-Type", "image/jpeg");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    return res.send(buffer);
+  } catch {
+    return res.status(404).end();
+  }
+});
+
+app.get("/api/telegram/arquivo/:id", async (req, res) => {
+  const idParam = typeof req.params.id === "string" ? req.params.id.trim() : "";
+  if (!/^\d{1,12}$/.test(idParam)) {
+    return res.status(400).json({ error: "Identificador inválido." });
+  }
+  try {
+    await streamTelegramBookFile(Number(idParam), req, res);
+  } catch (err: any) {
+    if (err instanceof TelegramConfigError) {
+      if (!res.headersSent) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
+      return;
+    }
+    console.error("[/api/telegram/arquivo] Error:", err?.message || err);
+    if (!res.headersSent) {
+      return res.status(502).json({ error: "Erro ao baixar o arquivo solicitado." });
+    }
+  }
+});
+
 app.get("/api/books/search", async (req, res) => {
   const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
   if (rawQuery.length < 2) {
@@ -238,16 +913,22 @@ app.get("/api/books/search", async (req, res) => {
   }
 
   const normQuery = normalizeText(rawQuery);
+  const sourceFilter = typeof req.query.source === "string" ? req.query.source.trim() : "";
+  const filterBySource = (items: ServerBookResult[]) =>
+    sourceFilter && sourceFilter !== "Todos"
+      ? items.filter((item) => item.source.toLowerCase() === sourceFilter.toLowerCase())
+      : items;
+
   const cacheKey = normQuery;
   const cached = bookSearchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    return res.json({ results: cached.results });
+    return res.json({ results: filterBySource(cached.results) });
   }
 
   const encoded = encodeURIComponent(rawQuery);
   const iaQuery = encodeURIComponent(`(${rawQuery}) AND mediatype:texts`);
 
-  const [openLibraryData, internetArchiveData, gutendexData] = await Promise.all([
+  const [openLibraryData, internetArchiveData, gutendexData, gutenbergDirectResults, oceanOfPdfResults, nossaBibliotecaResults] = await Promise.all([
     fetchJsonWithTimeout(
       `https://openlibrary.org/search.json?q=${encoded}&limit=18&fields=key,title,author_name,first_publish_year,cover_i,ia,language,ebook_access`,
       4500
@@ -260,6 +941,9 @@ app.get("/api/books/search", async (req, res) => {
       `https://gutendex.com/books/?search=${encoded}`,
       3000
     ),
+    searchGutenbergCatalog(rawQuery, 3500),
+    searchOceanOfPdf(rawQuery, 2200),
+    searchNossaBiblioteca(rawQuery, 1500),
   ]);
 
   const combined: ServerBookResult[] = [];
@@ -271,6 +955,13 @@ app.get("/api/books/search", async (req, res) => {
     seenKeys.add(key);
     combined.push(item);
   };
+
+  for (const item of oceanOfPdfResults) {
+    pushUnique(item);
+  }
+  for (const item of nossaBibliotecaResults) {
+    pushUnique(item);
+  }
 
   if (Array.isArray(openLibraryData?.docs)) {
     for (let i = 0; i < openLibraryData.docs.length; i++) {
@@ -357,11 +1048,30 @@ app.get("/api/books/search", async (req, res) => {
       const book = gutendexData.results[i];
       if (!book?.title) continue;
       const availableFormats: string[] = [];
-      if (book.formats?.["application/epub+zip"]) availableFormats.push("EPUB");
-      if (book.formats?.["application/pdf"]) availableFormats.push("PDF");
-      if (book.formats?.["text/plain; charset=utf-8"] || book.formats?.["text/plain"]) {
-        availableFormats.push("TXT");
-      }
+      const epubUrl =
+        typeof book.formats?.["application/epub+zip"] === "string"
+          ? book.formats["application/epub+zip"]
+          : undefined;
+      const pdfUrl =
+        typeof book.formats?.["application/pdf"] === "string"
+          ? book.formats["application/pdf"]
+          : undefined;
+      const txtUrl =
+        typeof book.formats?.["text/plain; charset=utf-8"] === "string"
+          ? book.formats["text/plain; charset=utf-8"]
+          : typeof book.formats?.["text/plain"] === "string"
+            ? book.formats["text/plain"]
+            : typeof book.formats?.["text/plain; charset=us-ascii"] === "string"
+              ? book.formats["text/plain; charset=us-ascii"]
+              : undefined;
+
+      if (epubUrl) availableFormats.push("EPUB");
+      if (pdfUrl) availableFormats.push("PDF");
+      if (txtUrl) availableFormats.push("TXT");
+
+      const preferredDownloadUrl = epubUrl || pdfUrl || txtUrl;
+      const preferredExt = epubUrl ? "epub" : pdfUrl ? "pdf" : txtUrl ? "txt" : undefined;
+
       const author =
         Array.isArray(book.authors) && book.authors.length > 0
           ? String(book.authors[0].name)
@@ -380,11 +1090,17 @@ app.get("/api/books/search", async (req, res) => {
         format: availableFormats.length > 0 ? availableFormats.join(", ") : "EPUB, HTML",
         source: "Project Gutenberg",
         url: `https://www.gutenberg.org/ebooks/${book.id}`,
+        downloadUrl: preferredDownloadUrl,
+        downloadExt: preferredExt,
         coverUrl: book.formats?.["image/jpeg"] || undefined,
         language: lang,
         directAccess: true,
       });
     }
+  }
+
+  for (const item of gutenbergDirectResults) {
+    pushUnique(item);
   }
 
   combined.sort((a, b) => scoreBookResult(b, normQuery) - scoreBookResult(a, normQuery));
@@ -398,7 +1114,186 @@ app.get("/api/books/search", async (req, res) => {
     results: combined,
   });
 
-  res.json({ results: combined });
+  res.json({ results: filterBySource(combined) });
+});
+
+app.get("/api/books/resolve-file", async (req, res) => {
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  if (!rawUrl) {
+    return res.status(400).json({ error: "URL do livro não informada." });
+  }
+
+  try {
+    const safeUrl = await assertSafeEbookUrl(rawUrl);
+    const directExt = inferExtFromUrl(safeUrl.toString());
+    if (directExt) {
+      return res.json({
+        directUrl: safeUrl.toString(),
+        ext: directExt,
+        externalUrl: safeUrl.toString(),
+      });
+    }
+
+    const host = safeUrl.hostname.toLowerCase();
+
+    // Resolve Internet Archive item page -> best EPUB / PDF / TXT file
+    if (host.endsWith("archive.org")) {
+      const match = /\/(?:details|download)\/([^/?#]+)/i.exec(safeUrl.pathname);
+      if (match?.[1]) {
+        const identifier = decodeURIComponent(match[1]);
+        const metaData = await fetchJsonWithTimeout(
+          `https://archive.org/metadata/${encodeURIComponent(identifier)}`,
+          5500
+        );
+        const files: Array<{ name?: string; format?: string; size?: string; private?: string }> =
+          Array.isArray(metaData?.files) ? metaData.files : [];
+
+        const isUsable = (f: { name?: string; private?: string }) => {
+          if (!f?.name || f.private === "true") return false;
+          const n = f.name.toLowerCase();
+          if (n.endsWith("_meta.xml") || n.endsWith("_files.xml") || n.endsWith(".sqlite")) return false;
+          return true;
+        };
+
+        const epubFile = files.find((f) => isUsable(f) && f.name!.toLowerCase().endsWith(".epub"));
+        const pdfFile = files.find(
+          (f) =>
+            isUsable(f) &&
+            f.name!.toLowerCase().endsWith(".pdf") &&
+            !f.name!.toLowerCase().includes("_bw.pdf")
+        ) || files.find((f) => isUsable(f) && f.name!.toLowerCase().endsWith(".pdf"));
+        const txtFile = files.find(
+          (f) =>
+            isUsable(f) &&
+            (f.name!.toLowerCase().endsWith("_djvu.txt") || f.name!.toLowerCase().endsWith(".txt"))
+        );
+
+        const picked = epubFile || pdfFile || txtFile;
+        if (picked?.name) {
+          const ext = inferExtFromUrl(picked.name) || "pdf";
+          return res.json({
+            directUrl: `https://archive.org/download/${encodeURIComponent(identifier)}/${encodeURIComponent(picked.name)}`,
+            ext,
+            filename: picked.name.split("/").pop(),
+            externalUrl: safeUrl.toString(),
+          });
+        }
+      }
+    }
+
+    // Resolve Project Gutenberg item page -> direct EPUB
+    if (host.endsWith("gutenberg.org")) {
+      const match = /\/ebooks\/(\d+)/i.exec(safeUrl.pathname);
+      if (match?.[1]) {
+        const bookId = match[1];
+        return res.json({
+          directUrl: `https://www.gutenberg.org/ebooks/${bookId}.epub.images`,
+          ext: "epub",
+          externalUrl: safeUrl.toString(),
+        });
+      }
+    }
+
+    // Resolve Ocean of PDF article page if reachable without Cloudflare challenge
+    if (host.endsWith("oceanofpdf.com") && !safeUrl.searchParams.has("s")) {
+      try {
+        const { response } = await fetchSafeWithRedirects(safeUrl.toString(), 4000, {
+          "User-Agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        });
+        if (response.ok) {
+          const html = await response.text();
+          const directFileMatch = /href="(https?:\/\/[^"]+\.(?:epub|pdf)(?:\?[^"]*)?)"/i.exec(html);
+          if (directFileMatch?.[1]) {
+            const candidate = directFileMatch[1];
+            try {
+              const safeCandidate = await assertSafeEbookUrl(candidate);
+              const ext = inferExtFromUrl(safeCandidate.toString()) || "pdf";
+              return res.json({
+                directUrl: safeCandidate.toString(),
+                ext,
+                externalUrl: safeUrl.toString(),
+              });
+            } catch {
+              // Ignore untrusted redirect/link
+            }
+          }
+        }
+      } catch {
+        // Fall through to external page
+      }
+    }
+
+    return res.json({
+      directUrl: null,
+      ext: null,
+      externalUrl: safeUrl.toString(),
+    });
+  } catch (err: any) {
+    return res.status(400).json({
+      error: err?.message || "URL inválida para resolução do arquivo.",
+    });
+  }
+});
+
+app.get("/api/books/download", async (req, res) => {
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  const requestedFilename = typeof req.query.filename === "string" ? req.query.filename.trim() : "";
+  if (!rawUrl) {
+    return res.status(400).json({ error: "URL do arquivo não informada." });
+  }
+
+  try {
+    const { response, finalUrl } = await fetchSafeWithRedirects(rawUrl, 25000);
+    if (!response.ok) {
+      return res.status(response.status === 404 ? 404 : 502).json({
+        error: `Não foi possível baixar o arquivo (${response.status}).`,
+      });
+    }
+
+    const contentType = (response.headers.get("content-type") || "application/octet-stream").toLowerCase();
+    if (contentType.includes("text/html") && !finalUrl.toLowerCase().endsWith(".txt")) {
+      return res.status(422).json({
+        error: "O link retornou uma página HTML em vez de um arquivo EPUB, PDF ou TXT.",
+      });
+    }
+
+    const maxBytes = 50 * 1024 * 1024;
+    const contentLengthHeader = Number(response.headers.get("content-length") || "0");
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > maxBytes) {
+      return res.status(413).json({ error: "O arquivo excede o limite de 50 MB." });
+    }
+
+    const arrayBuf = await response.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+    if (buf.length > maxBytes) {
+      return res.status(413).json({ error: "O arquivo excede o limite de 50 MB." });
+    }
+    if (buf.length < 64) {
+      return res.status(502).json({ error: "Arquivo vazio ou incompleto." });
+    }
+
+    const inferredExt =
+      inferExtFromUrl(finalUrl) ||
+      (contentType.includes("epub")
+        ? "epub"
+        : contentType.includes("pdf")
+          ? "pdf"
+          : contentType.includes("text/plain")
+            ? "txt"
+            : "epub");
+    const safeFilename = sanitizeDownloadFilename(requestedFilename || "livro", inferredExt);
+
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Length", String(buf.length));
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+    return res.send(buf);
+  } catch (err: any) {
+    return res.status(400).json({
+      error: err?.message || "Falha ao baixar o arquivo.",
+    });
+  }
 });
 
 app.post("/api/tts", async (req, res) => {
@@ -408,38 +1303,58 @@ app.post("/api/tts", async (req, res) => {
       return res.status(400).json({ error: "Texto vazio para síntese de voz." });
     }
 
-    const text = rawText.slice(0, 1000);
-    const requestedVoice = typeof req.body?.voice === "string" && req.body.voice.trim()
-      ? req.body.voice.trim()
-      : "pt-BR-AntonioNeural";
-    const safeVoice = /^[a-zA-Z0-9-]+$/.test(requestedVoice)
-      ? requestedVoice
-      : "pt-BR-AntonioNeural";
+    const text = sanitizeSpeakableText(rawText).slice(0, 1000);
+    if (!/[a-zA-Z0-9\u00C0-\u024F]/.test(text)) {
+      return res.status(400).json({ error: "Trecho sem texto falável para síntese de voz." });
+    }
+    const requestedVoice =
+      typeof req.body?.voice === "string" && req.body.voice.trim()
+        ? req.body.voice.trim()
+        : "pt-BR-AntonioNeural";
 
-    const pitchNum = typeof req.body?.pitch === "number" && Number.isFinite(req.body.pitch)
-      ? Math.min(2.0, Math.max(0.5, req.body.pitch))
-      : 1.0;
-    const pitchPct = Math.round((pitchNum - 1.0) * 50);
+    if (!ALLOWED_EDGE_VOICE_IDS.has(requestedVoice)) {
+      return res.status(400).json({
+        error: "Voz não suportada. Use Antônio, Francisca ou Thalita.",
+      });
+    }
 
-    const cacheKey = `${safeVoice}|${pitchPct}|${text}`;
+    const rateNum =
+      typeof req.body?.rate === "number" && Number.isFinite(req.body.rate)
+        ? Math.min(3.0, Math.max(0.5, req.body.rate))
+        : 1.0;
+    const ratePct = Math.round((rateNum - 1.0) * 100);
+
+    const pitchNum =
+      typeof req.body?.pitch === "number" && Number.isFinite(req.body.pitch)
+        ? Math.min(2.0, Math.max(0.5, req.body.pitch))
+        : 1.0;
+    const effectivePitchPct =
+      requestedVoice === "pt-BR-AntonioNeural"
+        ? 0
+        : Math.round((pitchNum - 1.0) * 50);
+
+    const priority: EdgePriority =
+      req.body?.priority === "prefetch" ? "prefetch" : "live";
+
+    const cacheKey = `${requestedVoice}|${ratePct}|${effectivePitchPct}|${text}`;
     const cached = ttsCache.get(cacheKey);
     if (cached) {
       res.setHeader("Content-Type", "audio/mpeg");
       res.setHeader("Content-Length", cached.length.toString());
-      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Cache-Control", "public, max-age=86400");
       return res.send(cached);
     }
 
     let pendingPromise = ttsInFlight.get(cacheKey);
     if (!pendingPromise) {
-      pendingPromise = (async () => {
-        try {
-          return await synthesizeWithEdgeTts(text, safeVoice, pitchPct);
-        } catch (edgeErr) {
-          console.warn("[/api/tts] Edge TTS failed, using fallback:", (edgeErr as Error)?.message || edgeErr);
-          return await synthesizeWithGoogleFallback(text, safeVoice.slice(0, 5));
-        }
-      })();
+      // Strictly use requested Microsoft Edge TTS voice — NEVER substitute another voice
+      pendingPromise = synthesizeWithEdgeTtsRetry(
+        text,
+        requestedVoice,
+        ratePct,
+        effectivePitchPct,
+        priority
+      );
       ttsInFlight.set(cacheKey, pendingPromise);
     }
 
@@ -453,11 +1368,19 @@ app.post("/api/tts", async (req, res) => {
     setTtsCache(cacheKey, audioBuffer);
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader("Content-Length", audioBuffer.length.toString());
-    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("Cache-Control", "public, max-age=86400");
     return res.send(audioBuffer);
   } catch (err: any) {
-    console.error("[/api/tts] Synthesis error:", err);
-    return res.status(500).json({ error: "Falha ao sintetizar áudio para leitura." });
+    const requestedVoiceLabel =
+      CURATED_NEURAL_VOICES.find((v) => v.id === req.body?.voice)?.name || "selecionada";
+    console.warn(
+      "[/api/tts] Edge TTS unavailable after retries:",
+      (err as Error)?.message || err
+    );
+    res.setHeader("Retry-After", "2");
+    return res.status(502).json({
+      error: `A voz ${requestedVoiceLabel} está instável ou indisponível no momento. Tente novamente ou escolha outra voz.`,
+    });
   }
 });
 
@@ -1031,8 +1954,7 @@ ${bookContext.textSelection ? `Texto selecionado pelo leitor para análise diret
 
     // Robust fallback model selection
     const modelsToTry = [
-      "gemini-2.0-flash",
-      "gemini-1.5-flash",
+      "gemini-3.5-flash-lite",
       "gemini-2.5-flash",
       "gemini-2.5-pro"
     ];

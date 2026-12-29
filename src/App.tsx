@@ -7,9 +7,11 @@ import Library from './components/Library';
 import BookSearch from './components/BookSearch';
 import TranslatedBooks from './components/TranslatedBooks';
 import Settings from './components/Settings';
-import LiquidGlassTabBar, { AppTab } from './components/LiquidGlassTabBar';
+import { BottomNav, NAV_ITEMS, AppTab } from './components/BottomNav';
 import ReaderView from './components/ReaderView';
 import MiniPlayer from './components/MiniPlayer';
+import WelcomeScreen from './components/WelcomeScreen';
+import { YUBOOKS_BRAND_ICON } from './assets/logo';
 import { AudioPlayerProvider, useAudioPlayerActions } from './contexts/AudioPlayerContext';
 import {
   AuthProvider,
@@ -26,6 +28,7 @@ import { stripBlankPagesFromBook } from './utils/bookParser';
 import { fetchBookSynopsis } from './utils/bookSynopsis';
 import { isCapacitorNative } from './utils/ttsUtils';
 import { translateTextDirect } from './utils/nativeApiFallback';
+import { clearAllAudioCache } from './utils/audioCacheDb';
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
@@ -41,6 +44,34 @@ const DEFAULT_SETTINGS: AppSettings = {
   infiniteReading: false,
   pronunciations: []
 };
+
+const ONBOARDING_STORAGE_KEY = 'yubooks_onboarding_completed_v1';
+
+function detectExistingLocalUser(): boolean {
+  try {
+    if (localStorage.getItem(ONBOARDING_STORAGE_KEY)) return true;
+    const rawBooks = localStorage.getItem('yubooks_stored_books');
+    if (rawBooks) {
+      const parsed = JSON.parse(rawBooks);
+      if (Array.isArray(parsed) && parsed.length > 0) return true;
+    }
+    const rawTranslated = localStorage.getItem('yubooks_translated_books');
+    if (rawTranslated) {
+      const parsedTr = JSON.parse(rawTranslated);
+      if (Array.isArray(parsedTr) && parsedTr.length > 0) return true;
+    }
+    if (
+      localStorage.getItem('yubooks_last_opened_book_id') ||
+      localStorage.getItem('yubooks_stored_profile') ||
+      localStorage.getItem('yubooks_stored_settings')
+    ) {
+      return true;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return false;
+}
 
 interface AppContentProps {
   settings: AppSettings;
@@ -58,18 +89,43 @@ function AppContent({ settings, setSettings }: AppContentProps) {
   const uploadedContentIdsRef = useRef<Set<string>>(new Set());
   const skipNextCloudPushRef = useRef<boolean>(false);
 
+  const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState<boolean>(() => {
+    const existing = detectExistingLocalUser();
+    if (existing) {
+      try {
+        if (!localStorage.getItem(ONBOARDING_STORAGE_KEY)) {
+          localStorage.setItem(ONBOARDING_STORAGE_KEY, 'legacy');
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    return existing;
+  });
+
   // 1. Core State Managers
   const [activeTab, setActiveTab] = useState<AppTab>('library');
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
   const [showMiniPlayer, setShowMiniPlayer] = useState(false);
 
+  const completeOnboarding = useCallback((mode: 'google' | 'email' | 'guest' | 'authenticated') => {
+    try {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage errors
+    }
+    setHasCompletedOnboarding(true);
+  }, []);
+
+  useEffect(() => {
+    if (authReady && user && !hasCompletedOnboarding) {
+      const hasGoogle = user.providerData?.some((p) => p?.providerId === 'google.com');
+      completeOnboarding(hasGoogle ? 'google' : 'email');
+    }
+  }, [authReady, user, hasCompletedOnboarding, completeOnboarding]);
+
   useEffect(() => {
     if (isCapacitorNative()) {
-      import('@capacitor/status-bar').then(({ StatusBar, Style }) => {
-        StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
-        StatusBar.setBackgroundColor({ color: '#07070b' }).catch(() => {});
-      }).catch(() => {});
-
       import('@capacitor/splash-screen').then(({ SplashScreen }) => {
         SplashScreen.hide().catch(() => {});
       }).catch(() => {});
@@ -107,7 +163,8 @@ function AppContent({ settings, setSettings }: AppContentProps) {
   const booksRef = useRef<Book[]>(books);
   useEffect(() => {
     booksRef.current = books;
-  }, [books]);
+    audioActions.registerLibraryBooks(books);
+  }, [books, audioActions]);
 
   const [userProfile, setUserProfile] = useState<UserProfile>(() => {
     const saved = localStorage.getItem('yubooks_stored_profile');
@@ -163,31 +220,36 @@ function AppContent({ settings, setSettings }: AppContentProps) {
     infiniteReadingRef.current = settings.infiniteReading;
   }, [settings.infiniteReading]);
 
-  // 2. Synchronize Cache / LocalStorage
+  // 2. Synchronize Cache / LocalStorage (skip writing defaults before onboarding completes)
   useEffect(() => {
+    if (!hasCompletedOnboarding) return;
     localStorage.setItem('yubooks_stored_books', JSON.stringify(books));
-  }, [books]);
+  }, [books, hasCompletedOnboarding]);
 
   useEffect(() => {
+    if (!hasCompletedOnboarding) return;
     try {
       localStorage.setItem('yubooks_translated_books', JSON.stringify(translatedBooks));
     } catch {
       // Ignore storage quota errors
     }
-  }, [translatedBooks]);
+  }, [translatedBooks, hasCompletedOnboarding]);
 
   useEffect(() => {
+    if (!hasCompletedOnboarding) return;
     localStorage.setItem('yubooks_stored_profile', JSON.stringify(userProfile));
-  }, [userProfile]);
+  }, [userProfile, hasCompletedOnboarding]);
 
   useEffect(() => {
+    if (!hasCompletedOnboarding) return;
     localStorage.setItem('yubooks_stored_settings', JSON.stringify(settings));
     audioActions.syncSettings(settings);
-  }, [settings, audioActions]);
+  }, [settings, audioActions, hasCompletedOnboarding]);
 
   useEffect(() => {
+    if (!hasCompletedOnboarding) return;
     localStorage.setItem('yubooks_stored_collections', JSON.stringify(collections));
-  }, [collections]);
+  }, [collections, hasCompletedOnboarding]);
 
   // 2b. Google Account Cloud Hydration & Debounced Sync
   const settingsRef = useRef<AppSettings>(settings);
@@ -616,27 +678,29 @@ function AppContent({ settings, setSettings }: AppContentProps) {
     };
   }, [audioActions]);
 
-  // 3. Theme Controller Engine (Light / Dark / Auto)
+  // 3. Theme Controller Engine (Light / Dark / Auto / OLED Pro)
   useEffect(() => {
     const applyTheme = () => {
       const root = document.documentElement;
-      let isDark = settings.theme === 'dark';
+      const isOled = settings.theme === 'oled';
+      let isDark = settings.theme === 'dark' || isOled;
 
       if (settings.theme === 'auto') {
-        const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-        isDark = sysDark;
+        isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
       }
 
-      const bgColor = isDark ? '#07070b' : '#f8fafc';
-      if (isDark) {
-        root.classList.add('dark');
-        root.style.color = '#e2e8f0';
-      } else {
-        root.classList.remove('dark');
-        root.style.color = '#1e293b';
-      }
+      const bgColor = isOled ? '#030308' : isDark ? '#000000' : '#f8fafc';
+      root.classList.toggle('dark', isDark);
+      root.classList.toggle('light', !isDark);
+      root.classList.toggle('theme-oled', isOled);
+      root.classList.toggle('reduce-motion', settings.animationsEnabled === false);
+      root.style.color = isDark ? '#e2e8f0' : '#1e293b';
       root.style.backgroundColor = bgColor;
+      root.style.setProperty('--app-accent', settings.accentColor || '#3b82f6');
+      const clampedScale = Math.max(0.9, Math.min(1.15, settings.fontSizeMultiplier || 1.0));
+      root.style.fontSize = `${(16 * clampedScale).toFixed(2)}px`;
       document.body.style.backgroundColor = bgColor;
+
       let themeMeta = document.querySelector('meta[name="theme-color"]');
       if (!themeMeta) {
         themeMeta = document.createElement('meta');
@@ -644,6 +708,13 @@ function AppContent({ settings, setSettings }: AppContentProps) {
         document.head.appendChild(themeMeta);
       }
       themeMeta.setAttribute('content', bgColor);
+
+      if (isCapacitorNative()) {
+        import('@capacitor/status-bar').then(({ StatusBar, Style }) => {
+          StatusBar.setStyle({ style: isDark ? Style.Dark : Style.Light }).catch(() => {});
+          StatusBar.setBackgroundColor({ color: bgColor }).catch(() => {});
+        }).catch(() => {});
+      }
     };
 
     applyTheme();
@@ -654,7 +725,7 @@ function AppContent({ settings, setSettings }: AppContentProps) {
       mediaQuery.addEventListener('change', listener);
       return () => mediaQuery.removeEventListener('change', listener);
     }
-  }, [settings.theme]);
+  }, [settings.theme, settings.accentColor, settings.animationsEnabled, settings.fontSizeMultiplier]);
 
   // 4. Cold launch always starts on the Home screen (Library).
   // Switching apps briefly without closing keeps the active reader mounted.
@@ -739,12 +810,43 @@ function AppContent({ settings, setSettings }: AppContentProps) {
     }
   }, []);
 
+  const LAST_OPENED_BOOK_KEY = 'yubooks_last_opened_book_id';
+  const [lastOpenedBookId, setLastOpenedBookId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(LAST_OPENED_BOOK_KEY) || null;
+    } catch {
+      return null;
+    }
+  });
+
   // 6. Memoized callbacks so memoized child screens do not re-render unnecessarily
   const handleOpenBook = useCallback((book: Book) => {
+    const now = new Date().toISOString();
     const latest =
       booksRef.current.find(b => b.id === book.id) ||
       translatedBooks.find(b => b.id === book.id);
-    setActiveBook(latest ? { ...latest, currentPage: book.currentPage } : book);
+    const resolvedBook = latest
+      ? {
+          ...latest,
+          currentPage: latest.currentPage || book.currentPage || 1,
+          lastReadDate: now,
+        }
+      : { ...book, lastReadDate: now };
+
+    setLastOpenedBookId(resolvedBook.id);
+    try {
+      localStorage.setItem(LAST_OPENED_BOOK_KEY, resolvedBook.id);
+    } catch {
+      // Ignore storage errors
+    }
+
+    setBooks((prev) =>
+      prev.some((b) => b.id === resolvedBook.id)
+        ? prev.map((b) => (b.id === resolvedBook.id ? { ...b, lastReadDate: now } : b))
+        : prev
+    );
+
+    setActiveBook(resolvedBook);
   }, [translatedBooks]);
 
   const handleCloseReader = useCallback(() => {
@@ -1158,6 +1260,17 @@ function AppContent({ settings, setSettings }: AppContentProps) {
         : prev
     );
     setActiveBook(prev => (prev && prev.id === bookId ? null : prev));
+    setLastOpenedBookId((prev) => {
+      if (prev === bookId) {
+        try {
+          localStorage.removeItem(LAST_OPENED_BOOK_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+        return null;
+      }
+      return prev;
+    });
     audioActions.syncBookDeleted(bookId);
     if (user && hydratedUidRef.current === user.uid) {
       const safeId = sanitizeDocId(bookId);
@@ -1171,6 +1284,34 @@ function AppContent({ settings, setSettings }: AppContentProps) {
 
   const handleCreateCollection = useCallback((name: string) => {
     setCollections(prev => [...prev, name]);
+  }, []);
+
+  const handleImportSearchBook = useCallback((rawBook: Book) => {
+    const cleanBook = stripBlankPagesFromBook(rawBook);
+    setBooks((prev) => {
+      const normTitle = cleanBook.title.trim().toLowerCase();
+      if (
+        prev.some(
+          (b) =>
+            b.id === cleanBook.id ||
+            (cleanBook.sourceId && (b.sourceId === cleanBook.sourceId || b.id === `tg-${cleanBook.sourceId}`)) ||
+            (b.title.trim().toLowerCase() === normTitle && b.format === cleanBook.format)
+        )
+      ) {
+        return prev;
+      }
+      return [cleanBook, ...prev];
+    });
+    if (!cleanBook.synopsis) {
+      void fetchBookSynopsis(cleanBook.title).then((syn) => {
+        if (!syn) return;
+        setBooks((prev) =>
+          prev.map((b) =>
+            b.id === cleanBook.id && b.title === cleanBook.title ? { ...b, synopsis: syn } : b
+          )
+        );
+      });
+    }
   }, []);
 
   const handleChangeProfile = useCallback(() => {
@@ -1192,40 +1333,47 @@ function AppContent({ settings, setSettings }: AppContentProps) {
     setBooks(Array.isArray(newBooks) ? newBooks.map(stripBlankPagesFromBook) : []);
   }, []);
 
-  const handleClearCache = useCallback(() => {
-    if (confirm("Isto restaurará todas as preferências do YuBooks Reader aos padrões originais do sistema. Prosseguir?")) {
-      localStorage.clear();
-      window.location.reload();
+  const handleClearCache = useCallback(async () => {
+    await clearAllAudioCache();
+    try {
+      localStorage.removeItem('yubooks_tts_stop_log');
+    } catch {
+      // Ignore storage errors
     }
   }, []);
 
-  return (
-    <div className="app-shell bg-[#f8fafc] dark:bg-[#07070b] text-gray-800 dark:text-gray-100 transition-colors duration-500 flex flex-col select-none">
+  if (!hasCompletedOnboarding && !authReady) {
+    return (
+      <div className="app-shell bg-[#040812] flex items-center justify-center select-none">
+        <img
+          src={YUBOOKS_BRAND_ICON}
+          alt="YuBooks Reader"
+          className="w-14 h-14 object-contain opacity-90"
+        />
+      </div>
+    );
+  }
 
-      {/* Dynamic Ambient Background Elements */}
-      <div className="absolute inset-0 overflow-hidden pointer-events-none z-0">
-        {/* Floating gradient blur blob 1 */}
-        <div
-          className="absolute w-[400px] h-[400px] rounded-full fluid-blob"
-          style={{
-            backgroundColor: `${settings.accentColor}20`,
-            top: activeTab === 'library' ? '-5%' : activeTab === 'search' ? '20%' : '50%',
-            left: activeTab === 'library' ? '-10%' : activeTab === 'search' ? '40%' : '10%',
-            transition: 'all 1.5s cubic-bezier(0.16, 1, 0.3, 1)',
-            filter: 'blur(100px)'
-          }}
-        />
-        {/* Floating gradient blur blob 2 */}
-        <div
-          className="absolute w-[350px] h-[350px] rounded-full fluid-blob"
-          style={{
-            backgroundColor: '#a855f715', // Lavender/Purple touch
-            bottom: activeTab === 'library' ? '10%' : activeTab === 'search' ? '-10%' : '30%',
-            right: activeTab === 'library' ? '-5%' : activeTab === 'search' ? '10%' : '40%',
-            transition: 'all 1.5s cubic-bezier(0.16, 1, 0.3, 1)',
-            filter: 'blur(100px)'
-          }}
-        />
+  if (!hasCompletedOnboarding && !user) {
+    return (
+      <WelcomeScreen
+        onContinueWithoutLogin={() => completeOnboarding('guest')}
+        onAuthenticated={(method) => completeOnboarding(method)}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`app-shell bg-[#f8fafc] dark:bg-[#000000] text-gray-800 dark:text-gray-100 transition-colors duration-300 flex flex-col select-none ${
+        settings.theme === 'oled' ? 'dark:!bg-[#030308]' : ''
+      }`}
+    >
+      {/* Dynamic Ambient Wavy Corner Glow — ONLY visible in OLED Pro theme */}
+      <div className="oled-wave-layer z-0" aria-hidden="true">
+        <div className="oled-arc-top-right" />
+        <div className="oled-arc-top-left" />
+        <div className="oled-arc-bottom-right" />
       </div>
 
       {/* Main Layout Workspace Content */}
@@ -1246,6 +1394,7 @@ function AppContent({ settings, setSettings }: AppContentProps) {
               accentColor={settings.accentColor}
               onDeleteBook={handleDeleteBook}
               translatingBookId={translationJob?.translatedBookId || null}
+              lastOpenedBookId={lastOpenedBookId}
               translationProgress={
                 translationJob
                   ? { completed: translationJob.completedPages, total: translationJob.totalPages }
@@ -1257,6 +1406,9 @@ function AppContent({ settings, setSettings }: AppContentProps) {
           {activeTab === 'search' && (
             <BookSearch
               accentColor={settings.accentColor}
+              libraryBooks={books}
+              onImportBook={handleImportSearchBook}
+              onOpenBook={handleOpenBook}
             />
           )}
 
@@ -1295,13 +1447,20 @@ function AppContent({ settings, setSettings }: AppContentProps) {
           onOpenBook={handleOpenBook}
         />
 
+        {/* Global Bottom Blur Fade behind Floating Navigation */}
+        {!isKeyboardVisible && (
+          <div className="app-bottom-blur" aria-hidden="true" />
+        )}
+
         {/* Global Floating Navigation tab bar */}
-        <LiquidGlassTabBar
-          activeTab={activeTab}
-          setActiveTab={setActiveTab}
-          accentColor={settings.accentColor}
-          isVisible={!isKeyboardVisible}
-        />
+        {!isKeyboardVisible && (
+          <BottomNav
+            items={NAV_ITEMS}
+            activeTab={activeTab}
+            onChangeTab={setActiveTab}
+            accentColor={settings.accentColor}
+          />
+        )}
       </div>
 
       {/* Full viewport Reader overlay portal */}
@@ -1314,13 +1473,6 @@ function AppContent({ settings, setSettings }: AppContentProps) {
           onDeleteBook={handleDeleteBook}
           accentColor={settings.accentColor}
           settings={settings}
-          onStartTranslateBook={handleStartTranslateBook}
-          isTranslatingThisBook={translationJob?.bookId === activeBook.id}
-          translationProgressLabel={
-            translationJob?.bookId === activeBook.id
-              ? `${translationJob.completedPages}/${translationJob.totalPages}`
-              : undefined
-          }
         />
       )}
     </div>
