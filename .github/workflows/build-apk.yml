@@ -16,6 +16,9 @@ jobs:
   build-android-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
 
     steps:
       - name: Checkout repository

@@ -20,6 +20,8 @@ jobs:
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
       COCOAPODS_DISABLE_STATS: "true"
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
 
     steps:
       - name: Checkout repository
@@ -69,8 +71,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -d "ios" ]; then
-            npx cap add ios
+            # Avoid failing prematurely if initial pod install runs before Podfile is patched for iOS 15+
+            npx cap add ios || true
           fi
+          test -d "ios/App"
+          test -f "ios/App/Podfile"
+          test -f "ios/App/App/Info.plist"
 
       - name: Patch Podfile for Xcode 16/26 compatibility and unsigned builds
         run: |
@@ -146,11 +152,9 @@ jobs:
       - name: Sync Capacitor iOS and install Pods
         run: |
           set -euo pipefail
-          npx cap sync ios || {
-            echo "Sincronizacao inicial falhou, atualizando CocoaPods..."
-            (cd ios/App && pod repo update && pod install --repo-update)
-            npx cap sync ios
-          }
+          npx cap copy ios
+          (cd ios/App && (pod install || (pod repo update && pod install --repo-update)))
+          npx cap sync ios || (cd ios/App && pod install --repo-update && cd ../.. && npx cap copy ios)
           echo "Verificando app local empacotado (sem server.url remoto)..."
           test -s ios/App/App/public/index.html
           test -f ios/App/App/capacitor.config.json
@@ -166,44 +170,42 @@ jobs:
       - name: Configure iOS Info.plist (name, bundle id, version, background audio, permissions)
         run: |
           set -euo pipefail
-          PLIST="ios/App/App/Info.plist"
-          test -f "$PLIST"
+          python3 - <<'PY'
+          import os
+          import plistlib
+          from pathlib import Path
 
-          set_plist_key() {
-            local key="$1"
-            local type="$2"
-            local val="$3"
-            /usr/libexec/PlistBuddy -c "Delete :${key}" "$PLIST" 2>/dev/null || true
-            /usr/libexec/PlistBuddy -c "Add :${key} ${type} ${val}" "$PLIST"
-          }
+          plist_path = Path("ios/App/App/Info.plist")
+          if not plist_path.exists():
+              raise SystemExit("Erro: Info.plist nao encontrado.")
 
-          set_plist_key "CFBundleDisplayName" "string" "YuBooks"
-          set_plist_key "CFBundleName" "string" "YuBooks"
-          set_plist_key "CFBundleIdentifier" "string" "com.yubooks.reader"
-          set_plist_key "CFBundleShortVersionString" "string" "1.0.${GITHUB_RUN_NUMBER}"
-          set_plist_key "CFBundleVersion" "string" "${GITHUB_RUN_NUMBER}"
-          set_plist_key "UIViewControllerBasedStatusBarAppearance" "bool" "true"
-          set_plist_key "ITSAppUsesNonExemptEncryption" "bool" "false"
+          with plist_path.open("rb") as f:
+              data = plistlib.load(f)
 
-          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
+          run_num = str(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          data["CFBundleDisplayName"] = "YuBooks"
+          data["CFBundleName"] = "YuBooks"
+          data["CFBundleIdentifier"] = "com.yubooks.reader"
+          data["CFBundleShortVersionString"] = f"1.0.{run_num}"
+          data["CFBundleVersion"] = run_num
+          data["UIViewControllerBasedStatusBarAppearance"] = True
+          data["ITSAppUsesNonExemptEncryption"] = False
+          data["UIBackgroundModes"] = ["audio"]
+          data["CFBundleURLTypes"] = [
+              {
+                  "CFBundleURLName": "com.yubooks.reader",
+                  "CFBundleURLSchemes": ["yubooks", "com.yubooks.reader"],
+              }
+          ]
+          data["NSPhotoLibraryUsageDescription"] = "Permite escolher uma foto da galeria para o seu perfil no YuBooks."
+          data["NSCameraUsageDescription"] = "Permite tirar uma foto para o seu perfil no YuBooks."
 
-          /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.yubooks.reader" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string yubooks" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string com.yubooks.reader" "$PLIST"
+          with plist_path.open("wb") as f:
+              plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=False)
 
-          /usr/libexec/PlistBuddy -c "Delete :NSPhotoLibraryUsageDescription" "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string Permite escolher uma foto da galeria para o seu perfil no YuBooks." "$PLIST"
-
-          /usr/libexec/PlistBuddy -c "Delete :NSCameraUsageDescription" "$PLIST" 2>/dev/null || true
-          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string Permite tirar uma foto para o seu perfil no YuBooks." "$PLIST"
-
-          plutil -lint "$PLIST"
+          print("OK: Info.plist atualizado via plistlib.")
+          PY
+          plutil -lint "ios/App/App/Info.plist"
 
       - name: Configure iOS AppIcon from public/icon.png
         run: |

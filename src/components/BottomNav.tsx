@@ -59,7 +59,7 @@ function BottomNavInner<T extends string>({
     <div className="fixed bottom-[max(0.9rem,env(safe-area-inset-bottom))] left-0 right-0 z-[45] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] flex items-center justify-center pointer-events-none select-none">
       <nav
         aria-label="Navegação principal"
-        className="pointer-events-auto liquid-glass rounded-full p-1.5 relative grid items-center w-full max-w-[var(--bottom-bar-max-width,340px)]"
+        className="pointer-events-auto liquid-glass-nav rounded-full p-1.5 relative grid items-center w-full max-w-[var(--bottom-bar-max-width,340px)]"
         style={{
           gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))`,
         }}

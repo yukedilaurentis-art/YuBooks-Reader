@@ -30,8 +30,8 @@ interface LibraryProps {
 type SortOption = 'title' | 'author' | 'importDate' | 'lastReadDate' | 'totalPages' | 'fileSizeNum';
 
 const LIBRARY_VIRTUALIZE_THRESHOLD = 18;
-const GRID_GAP_PX = 24; // Tailwind gap-6
-const CARD_METADATA_EST_PX = 76;
+const GRID_GAP_PX = 16; // Tailwind gap-4
+const CARD_METADATA_EST_PX = 50;
 
 const getResponsiveColumnCount = (width: number): number => {
   if (width >= 1280) return 6;
@@ -219,7 +219,7 @@ const BookCard = React.memo(function BookCard({
       </div>
 
       {/* Metadata & Title */}
-      <div className="mt-3 flex-1 min-w-0">
+      <div className="mt-2 flex-1 min-w-0">
         <div className="flex items-start justify-between gap-1 w-full">
           <div className="min-w-0 flex-1 cursor-pointer" onClick={() => onOpenBook(book)}>
             <h4 className="font-display font-medium text-xs text-gray-800 dark:text-gray-100 truncate group-hover:text-blue-400 transition-colors">
@@ -243,9 +243,9 @@ const BookCard = React.memo(function BookCard({
           </button>
         </div>
 
-        {/* Progress Indicator / Translating Label */}
-        {isTranslating ? (
-          <div className="mt-2.5 flex items-center justify-between gap-2 w-full">
+        {/* Translating Label (progress bar removed for cleaner, tighter shelf) */}
+        {isTranslating && (
+          <div className="mt-1.5 flex items-center justify-between gap-2 w-full">
             <span className="text-[10px] font-semibold truncate" style={{ color: accentColor }}>
               Tradução em andamento
             </span>
@@ -254,21 +254,6 @@ const BookCard = React.memo(function BookCard({
                 {translationLabel}
               </span>
             )}
-          </div>
-        ) : (
-          <div className="mt-2.5 flex items-center gap-2 w-full">
-            <div className="flex-1 bg-gray-200 dark:bg-white/10 h-1 rounded-full overflow-hidden">
-              <div
-                className="h-full rounded-full transition-all duration-500"
-                style={{
-                  width: `${book.progress}%`,
-                  backgroundColor: accentColor
-                }}
-              />
-            </div>
-            <span className="text-[9px] text-gray-400 font-mono font-medium">
-              {book.progress}%
-            </span>
           </div>
         )}
       </div>
@@ -1014,7 +999,7 @@ const Library = React.memo(function Library({
 
       {/* 4. Shelf / Books Grid Layout */}
       {filteredAndSortedBooks.length === 0 ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-6 mb-8">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-4 mb-8">
           {/* Single book-shaped "+" import card */}
           <div 
             onClick={handleTriggerFileImport}
@@ -1042,7 +1027,7 @@ const Library = React.memo(function Library({
           style={{ height: `${totalRows * gridMetrics.rowHeight}px` }}
         >
           <div
-            className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-6 absolute left-0 right-0"
+            className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-4 absolute left-0 right-0"
             style={{ top: `${visibleRowRange.startRow * gridMetrics.rowHeight}px` }}
           >
             {visibleBooks.map((book) => {
@@ -1089,7 +1074,7 @@ const Library = React.memo(function Library({
           </div>
         </div>
       ) : (
-        <div ref={gridContainerRef} className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-6 mb-8">
+        <div ref={gridContainerRef} className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-x-5 gap-y-4 mb-8">
           {filteredAndSortedBooks.map((book) => {
             const isCardTranslating =
               Boolean(translatingBookId && book.id === translatingBookId) || Boolean(book.isTranslating);
