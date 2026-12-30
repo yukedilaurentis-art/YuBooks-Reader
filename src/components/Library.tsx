@@ -337,12 +337,14 @@ const Library = React.memo(function Library({
     try {
       const newBook = await parseBookFile(file, setImportStatusMessage);
       onUpdateBooks((prev) => [newBook, ...prev]);
-      // Automatically fetch and lock a brief synopsis in the background
-      void fetchBookSynopsis(newBook.title).then((syn) => {
+      // Automatically fetch and lock a brief synopsis in the background (matching title + author)
+      void fetchBookSynopsis(newBook.title, newBook.author).then((syn) => {
         if (!syn) return;
         onUpdateBooks((prev) =>
           prev.map((b) =>
-            b.id === newBook.id && b.title === newBook.title ? { ...b, synopsis: syn } : b
+            b.id === newBook.id && b.title === newBook.title && b.author === newBook.author
+              ? { ...b, synopsis: syn }
+              : b
           )
         );
       });
@@ -381,20 +383,46 @@ const Library = React.memo(function Library({
 
   useEffect(() => {
     if (!liveInfoBook) return;
-    if (liveInfoBook.synopsis && liveInfoBook.synopsis.trim().length > 0) return;
-    const key = `${liveInfoBook.id}|${liveInfoBook.title.trim().toLowerCase()}`;
+    const targetTitle = liveInfoBook.title;
+    const targetAuthor = (liveInfoBook.author || '').trim();
+    const bookId = liveInfoBook.id;
+    const existingSyn = (liveInfoBook.synopsis || '').trim();
+    const norm = (v: string) =>
+      v.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    const normAuthor = norm(targetAuthor);
+    const authorKnown =
+      normAuthor.length >= 2 &&
+      !/^(desconhecido|autor desconhecido|anonimo|anonymous|unknown|sem autor)$/.test(normAuthor);
+    const authorTokens = normAuthor.split(/\s+/).filter((t) => t.length >= 2 && !['de', 'do', 'da', 'dos', 'das'].includes(t));
+    const surname = authorTokens[authorTokens.length - 1] || '';
+
+    // Detect pre-saved synopsis that belongs to a different author/title (e.g. "Alice" by Joseph Delaney
+    // holding "Alice no País das Maravilhas" / Lewis Carroll)
+    const normSyn = ` ${norm(existingSyn)} `;
+    const mentionsAuthor = surname ? normSyn.includes(` ${surname} `) : true;
+    const suspiciousMismatch =
+      Boolean(existingSyn) &&
+      authorKnown &&
+      !mentionsAuthor &&
+      /(pais das maravilhas|wonderland|lewis carroll|escrito por|written by|romance de|livro de|novela de|publicad[oa] por)/i.test(
+        norm(existingSyn)
+      );
+
+    if (existingSyn && !suspiciousMismatch) return;
+
+    const key = `${bookId}|${norm(targetTitle)}|${normAuthor}`;
     if (fetchedSynopsisKeysRef.current.has(key)) return;
     fetchedSynopsisKeysRef.current.add(key);
 
-    const bookId = liveInfoBook.id;
-    const targetTitle = liveInfoBook.title;
     setSynopsisLoadingId(bookId);
-    void fetchBookSynopsis(targetTitle)
+    void fetchBookSynopsis(targetTitle, targetAuthor)
       .then((syn) => {
-        if (!syn) return;
+        if (!syn && !suspiciousMismatch) return;
         onUpdateBooks((prev) =>
           prev.map((b) =>
-            b.id === bookId && b.title === targetTitle ? { ...b, synopsis: syn } : b
+            b.id === bookId && b.title === targetTitle && (b.author || '').trim() === targetAuthor
+              ? { ...b, synopsis: syn || undefined }
+              : b
           )
         );
       })
@@ -579,6 +607,9 @@ const Library = React.memo(function Library({
     const existingBook = books.find((b) => b.id === bookId);
     const titleChanged =
       existingBook && existingBook.title.trim().toLowerCase() !== newTitle.trim().toLowerCase();
+    const authorChanged =
+      existingBook && (existingBook.author || '').trim().toLowerCase() !== newAuthor.trim().toLowerCase();
+    const metaChanged = Boolean(titleChanged || authorChanged);
 
     onUpdateBooks((prev) =>
       prev.map((b) =>
@@ -587,22 +618,24 @@ const Library = React.memo(function Library({
               ...b,
               title: newTitle,
               author: newAuthor,
-              ...(titleChanged ? { synopsis: undefined } : {}),
+              ...(metaChanged ? { synopsis: undefined } : {}),
             }
           : b
       )
     );
     audioActions.syncBookMeta(bookId, newTitle, newAuthor);
 
-    if (titleChanged) {
-      const nextKey = `${bookId}|${newTitle.trim().toLowerCase()}`;
+    if (metaChanged) {
+      const nextKey = `${bookId}|${newTitle.trim().toLowerCase()}|${newAuthor.trim().toLowerCase()}`;
       fetchedSynopsisKeysRef.current.add(nextKey);
       setSynopsisLoadingId(bookId);
-      void fetchBookSynopsis(newTitle)
+      void fetchBookSynopsis(newTitle, newAuthor)
         .then((syn) => {
           onUpdateBooks((prev) =>
             prev.map((b) =>
-              b.id === bookId && b.title === newTitle ? { ...b, synopsis: syn || undefined } : b
+              b.id === bookId && b.title === newTitle && (b.author || '').trim() === newAuthor.trim()
+                ? { ...b, synopsis: syn || undefined }
+                : b
             )
           );
         })
@@ -775,7 +808,7 @@ const Library = React.memo(function Library({
 
       <div
         ref={scrollContainerRef}
-        className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar pt-[calc(4.35rem+env(safe-area-inset-top))] pb-[calc(var(--nav-height,52px)+var(--miniplayer-offset,0px)+32px+env(safe-area-inset-bottom))] px-4 md:px-8 max-w-7xl mx-auto"
+        className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar pt-[calc(4.35rem+env(safe-area-inset-top))] pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+48px+env(safe-area-inset-bottom))] px-4 md:px-8 max-w-7xl mx-auto"
       >
         {/* 3. Horizontal Categories Filter Tabs (Natural scroll flow — zero scroll jumps) */}
         <div className="mt-1 mb-4">
@@ -1219,7 +1252,11 @@ const Library = React.memo(function Library({
                       <div className="h-2 w-full rounded bg-black/[0.08] dark:bg-white/10" />
                       <div className="h-2 w-4/5 rounded bg-black/[0.08] dark:bg-white/10" />
                     </div>
-                  ) : null}
+                  ) : (
+                    <p className="text-[10.5px] leading-snug text-gray-500 dark:text-gray-400 italic">
+                      Sinopse não encontrada para este título e autor.
+                    </p>
+                  )}
                 </div>
               </div>
             </div>

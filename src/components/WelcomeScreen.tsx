@@ -53,7 +53,6 @@ export default function WelcomeScreen({
     clearAuthError,
   } = useAuth();
 
-  const [heroLoaded, setHeroLoaded] = useState(true);
   const [showEmailModal, setShowEmailModal] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [emailInput, setEmailInput] = useState('');
@@ -122,18 +121,27 @@ export default function WelcomeScreen({
 
   return (
     <div className="relative app-shell bg-[#040812] text-white flex flex-col justify-between overflow-y-auto native-scroll no-scrollbar select-none min-h-screen">
-      {/* Background full vertical wallpaper */}
-      <div className="fixed inset-0 z-0 flex justify-center bg-[#040812] overflow-hidden pointer-events-none">
-        {heroLoaded && (
-          <img
-            src="/assets/aistudio/158_Sem_Ti_tulo_20261229183842_16a971d0.png"
-            alt="Ambiente noturno acolhedor de leitura"
-            onError={() => setHeroLoaded(false)}
-            className="w-full max-w-[480px] h-full object-cover object-top select-none pointer-events-none"
-            draggable={false}
-            referrerPolicy="no-referrer"
-          />
-        )}
+      {/* Fixed full vertical wallpaper — eager & sync decoded so it appears immediately without flicker */}
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 z-0 flex justify-center bg-[#040812] overflow-hidden pointer-events-none"
+        style={{
+          backgroundImage: 'url("/assets/aistudio/158_Sem_Ti_tulo_20261229183842_16a971d0.png")',
+          backgroundSize: 'min(100%, 480px) auto',
+          backgroundPosition: 'top center',
+          backgroundRepeat: 'no-repeat',
+          transform: 'translateZ(0)',
+        }}
+      >
+        <img
+          src="/assets/aistudio/158_Sem_Ti_tulo_20261229183842_16a971d0.png"
+          alt="Ambiente noturno acolhedor de leitura"
+          loading="eager"
+          fetchPriority="high"
+          decoding="sync"
+          className="w-full max-w-[480px] h-full object-cover object-top select-none pointer-events-none"
+          draggable={false}
+        />
         {/* Subtle bottom fade to guarantee text and buttons contrast */}
         <div
           aria-hidden="true"

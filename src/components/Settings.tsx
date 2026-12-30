@@ -48,6 +48,7 @@ import { sendFeedbackDirect } from '../utils/nativeApiFallback';
 import { getAudioCacheSizeBytes } from '../utils/audioCacheDb';
 import { YUBOOKS_BRAND_ICON } from '../assets/logo';
 import { APP_VERSION } from '../constants/version';
+import TelegramConnectSection from './TelegramConnectSection';
 
 type SettingsPage =
   | 'index'
@@ -602,7 +603,7 @@ const Settings = React.memo(function Settings({
   return (
     <div
       ref={scrollRef}
-      className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar pb-[calc(var(--nav-height,52px)+var(--miniplayer-offset,0px)+32px+env(safe-area-inset-bottom))] pt-[calc(0.9rem+env(safe-area-inset-top))] px-5 max-w-lg mx-auto select-none"
+      className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+48px+env(safe-area-inset-bottom))] pt-[calc(0.9rem+env(safe-area-inset-top))] px-5 max-w-lg mx-auto select-none"
     >
       <input
         ref={fileInputRef}
@@ -713,7 +714,7 @@ const Settings = React.memo(function Settings({
               {
                 id: 'account' as const,
                 title: 'Conta',
-                desc: 'E-mail, senha, Google e sincronização',
+                desc: 'E-mail, Google, Telegram e sincronização',
                 tint: '#60a5fa',
                 icon: User,
               },
@@ -945,6 +946,8 @@ const Settings = React.memo(function Settings({
                 )}
               </div>
             )}
+
+            <TelegramConnectSection accentColor={accentColor} />
 
             <button
               type="button"

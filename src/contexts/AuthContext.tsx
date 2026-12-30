@@ -33,6 +33,7 @@ import {
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import { AppSettings, Book, BookFormat, UserProfile } from '../types';
 import { getApiUrl, isCapacitorNative } from '../utils/ttsUtils';
+import { clearAuthedTelegramBlobCache } from '../utils/telegramClient';
 
 export interface CloudPreferencesData {
   theme: 'light' | 'dark' | 'auto' | 'oled';
@@ -916,8 +917,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       pollTimerRef.current = null;
     }
     try {
+      clearAuthedTelegramBlobCache();
       await signOut(auth);
       setUserVersion((v) => v + 1);
+      window.dispatchEvent(new CustomEvent('yubooks:telegram-changed', { detail: { connected: false } }));
     } catch {
       setAuthError('Falha ao sair da conta.');
     }

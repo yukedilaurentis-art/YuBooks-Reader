@@ -6,8 +6,6 @@ import {
   Edit2,
   Image as ImageIcon,
   Info,
-  Share2,
-  Download,
   FolderInput,
   Heart,
   Pin,
@@ -48,8 +46,6 @@ export default function ContextMenu({
   onRename,
   onChangeCover,
   onViewInfo,
-  onShare,
-  onExport,
   onMoveToCollection,
   onToggleFavorite,
   onTogglePin,
@@ -88,20 +84,15 @@ export default function ContextMenu({
 
   return (
     <div
-      className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/45 animate-fade-in"
+      className="fixed inset-0 z-[90] flex items-center justify-center px-5 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] bg-black/32 backdrop-blur-[4px] animate-fade-in"
       onClick={onClose}
     >
       <div
-        className="liquid-glass-premium rounded-t-[2rem] sm:rounded-3xl w-full sm:max-w-sm max-h-[85vh] overflow-y-auto no-scrollbar shadow-2xl border border-black/10 dark:border-white/15 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:pb-0"
+        className="liquid-glass-premium rounded-[1.85rem] w-full max-w-[336px] max-h-[82dvh] overflow-y-auto native-scroll no-scrollbar shadow-[0_20px_50px_rgba(0,0,0,0.45)] border border-black/10 dark:border-white/15"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Drag handle on mobile */}
-        <div className="flex justify-center pt-2.5 pb-1 sm:hidden">
-          <div className="w-10 h-1 rounded-full bg-gray-400/50 dark:bg-white/20" />
-        </div>
-
         {/* Book Header Preview */}
-        <div className="px-5 py-4 border-b border-black/[0.06] dark:border-white/10 flex items-center gap-3.5">
+        <div className="px-4 py-3.5 border-b border-black/[0.06] dark:border-white/10 flex items-center gap-3">
           <div className="w-12 h-16 rounded-xl shadow-lg relative overflow-hidden flex-shrink-0 flex items-center justify-center">
             {book.coverImage ? (
               <img
@@ -413,12 +404,13 @@ export default function ContextMenu({
               </button>
             </div>
 
-            {/* Grouped Settings Rows */}
-            <div className="rounded-2xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.06] overflow-hidden divide-y divide-black/[0.05] dark:divide-white/[0.05]">
+            {/* Grouped Settings Rows — Renomear, Alterar capa, Coleção, Detalhes, Excluir livro */}
+            <div className="rounded-2xl bg-black/[0.04] dark:bg-white/[0.05] border border-black/[0.06] dark:border-white/[0.08] overflow-hidden divide-y divide-black/[0.05] dark:divide-white/[0.06]">
               {[
                 { label: 'Renomear', icon: Edit2, color: 'bg-amber-500/15 text-amber-600 dark:text-amber-400', action: () => setPanel('rename'), chevron: true },
                 { label: 'Alterar capa', icon: ImageIcon, color: 'bg-sky-500/15 text-sky-600 dark:text-sky-400', action: () => setPanel('cover'), chevron: true },
                 { label: 'Coleção', icon: FolderInput, color: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400', action: () => setPanel('collection'), chevron: true, meta: book.collection },
+                { label: 'Detalhes', icon: Info, color: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400', action: () => { onViewInfo(); onClose(); }, chevron: true },
               ].map((row) => {
                 const Icon = row.icon;
                 return (
@@ -426,7 +418,7 @@ export default function ContextMenu({
                     key={row.label}
                     type="button"
                     onClick={row.action}
-                    className="w-full flex items-center gap-3 px-3.5 py-2.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition text-left"
+                    className="w-full flex items-center gap-3 px-3.5 py-2.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.07] transition text-left"
                   >
                     <div className={`w-7 h-7 rounded-xl flex items-center justify-center flex-shrink-0 ${row.color}`}>
                       <Icon className="w-3.5 h-3.5" />
@@ -443,33 +435,7 @@ export default function ContextMenu({
                   </button>
                 );
               })}
-            </div>
 
-            <div className="rounded-2xl bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.06] dark:border-white/[0.06] overflow-hidden divide-y divide-black/[0.05] dark:divide-white/[0.05]">
-              {[
-                { label: 'Compartilhar', icon: Share2, color: 'bg-blue-500/15 text-blue-600 dark:text-blue-400', action: () => { onShare(); onClose(); } },
-                { label: 'Exportar JSON', icon: Download, color: 'bg-orange-500/15 text-orange-600 dark:text-orange-400', action: () => { onExport(); onClose(); } },
-                { label: 'Detalhes', icon: Info, color: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400', action: () => { onViewInfo(); onClose(); } },
-              ].map((row) => {
-                const Icon = row.icon;
-                return (
-                  <button
-                    key={row.label}
-                    type="button"
-                    onClick={row.action}
-                    className="w-full flex items-center gap-3 px-3.5 py-2.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition text-left"
-                  >
-                    <div className={`w-7 h-7 rounded-xl flex items-center justify-center flex-shrink-0 ${row.color}`}>
-                      <Icon className="w-3.5 h-3.5" />
-                    </div>
-                    <span className="text-xs font-medium text-gray-800 dark:text-gray-100 flex-1">
-                      {row.label}
-                    </span>
-                  </button>
-                );
-              })}
-
-              {/* Destructive Action directly below Detalhes */}
               <button
                 type="button"
                 onClick={() => setPanel('delete')}

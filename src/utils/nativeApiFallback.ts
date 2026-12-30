@@ -396,12 +396,106 @@ function cleanSynopsisText(raw: string, maxChars = 420): string {
   return `${(lastSpace > 100 ? clipped.slice(0, lastSpace) : clipped).trim()}…`;
 }
 
-function matchesBookQuery(title: string, query: string): boolean {
-  const normT = normalizeText(title);
-  const tokens = normalizeText(query).split(/\s+/).filter((t) => t.length >= 3);
+const TITLE_STOPWORDS_NATIVE = new Set([
+  'o', 'a', 'os', 'as', 'de', 'do', 'da', 'dos', 'das', 'e', 'em', 'no', 'na', 'nos', 'nas',
+  'um', 'uma', 'uns', 'umas', 'por', 'para', 'com', 'sem', 'sob', 'sobre',
+  'the', 'of', 'and', 'to', 'in', 'on', 'at', 'for', 'with', 'an', 'by', 'from',
+]);
+
+function cleanAuthorNative(raw?: string): string {
+  const cleaned = (raw || '').trim();
+  if (!cleaned) return '';
+  const norm = normalizeText(cleaned);
+  if (
+    !norm ||
+    norm.length < 2 ||
+    /^(desconhecido|autor desconhecido|anonimo|anonymous|unknown|n\/a|sem autor|diversos|varios)$/.test(norm)
+  ) {
+    return '';
+  }
+  return cleaned;
+}
+
+function stripTitleNoiseNative(raw: string): string {
+  return raw
+    .replace(/\s*\([^)]*(?:livro|romance|novel|book|série|serie|trilogia|pt-?br|epub|pdf|vol\.?|volume|edi[çc][ãa]o)[^)]*\)\s*/gi, ' ')
+    .replace(/\s*\[[^\]]*\]\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getCoreTitleNative(text: string): string {
+  const stripped = stripTitleNoiseNative(text);
+  return stripped.split(/\s*[:—–]\s*/)[0]?.trim() || stripped;
+}
+
+function getSigTokensNative(text: string): string[] {
+  return normalizeText(text)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !TITLE_STOPWORDS_NATIVE.has(t));
+}
+
+function matchesExactTitleNative(candidateTitle: string, targetTitle: string): boolean {
+  const normCandFull = normalizeText(stripTitleNoiseNative(candidateTitle)).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normTargetFull = normalizeText(stripTitleNoiseNative(targetTitle)).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normCandFull || !normTargetFull) return false;
+  if (normCandFull === normTargetFull) return true;
+
+  const normCandCore = normalizeText(getCoreTitleNative(candidateTitle)).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normTargetCore = normalizeText(getCoreTitleNative(targetTitle)).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (normCandCore && normTargetCore && normCandCore === normTargetCore) return true;
+
+  const candTokens = getSigTokensNative(getCoreTitleNative(candidateTitle));
+  const targetTokens = getSigTokensNative(getCoreTitleNative(targetTitle));
+  if (candTokens.length === 0 || targetTokens.length === 0) return false;
+
+  const candSet = new Set(candTokens);
+  const hits = targetTokens.filter((t) => candSet.has(t)).length;
+  const requiredHits = targetTokens.length <= 3 ? targetTokens.length : Math.ceil(targetTokens.length * 0.85);
+  if (hits < requiredHits) return false;
+
+  const extraTokens = candTokens.filter((t) => !targetTokens.includes(t));
+  if (targetTokens.length === 1 && extraTokens.length > 0) return false;
+  if (extraTokens.length > 1) return false;
+  return true;
+}
+
+function getAuthorTokensNative(author: string): string[] {
+  return normalizeText(author)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !['de', 'do', 'da', 'dos', 'das', 'jr', 'sr', 'filho', 'neto', 'von', 'van'].includes(t));
+}
+
+function authorMatchesTextNative(text: string, author: string): boolean {
+  const clean = cleanAuthorNative(author);
+  if (!clean) return true;
+  const tokens = getAuthorTokensNative(clean);
   if (tokens.length === 0) return true;
-  const hits = tokens.filter((t) => normT.includes(t)).length;
-  return hits >= Math.max(1, Math.ceil(tokens.length * 0.5));
+  const normText = ` ${normalizeText(text).replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()} `;
+  if (tokens.length === 1) return normText.includes(` ${tokens[0]} `);
+  const surname = tokens[tokens.length - 1];
+  const first = tokens[0];
+  if (!normText.includes(` ${surname} `)) return false;
+  if (surname.length <= 5) return normText.includes(` ${first} `);
+  return true;
+}
+
+function authorMatchesListNative(candidateAuthors: string[], targetAuthor: string): boolean {
+  const clean = cleanAuthorNative(targetAuthor);
+  if (!clean) return true;
+  if (!Array.isArray(candidateAuthors) || candidateAuthors.length === 0) return false;
+  const targetTokens = getAuthorTokensNative(clean);
+  if (targetTokens.length === 0) return true;
+  const surname = targetTokens[targetTokens.length - 1];
+  const first = targetTokens[0];
+  return candidateAuthors.some((cand) => {
+    const candTokens = getAuthorTokensNative(cand);
+    if (!candTokens.includes(surname)) return false;
+    if (targetTokens.length === 1) return true;
+    return candTokens.includes(first) || candTokens.some((ct) => ct.startsWith(first[0]) && surname.length >= 5 && ct.length === 1);
+  });
 }
 
 function isLikelyBookSummary(text: string): boolean {
@@ -410,11 +504,18 @@ function isLikelyBookSummary(text: string): boolean {
   );
 }
 
-async function fetchWikiDirect(lang: 'pt' | 'en', query: string): Promise<{ title: string; extract: string } | null> {
-  const searchTerm = lang === 'pt' ? `${query} livro` : `${query} book novel`;
+async function fetchWikiDirect(lang: 'pt' | 'en', query: string, author: string): Promise<{ title: string; extract: string } | null> {
+  const cleanAuth = cleanAuthorNative(author);
+  const searchTerm = cleanAuth
+    ? lang === 'pt'
+      ? `"${query}" "${cleanAuth}" livro`
+      : `"${query}" "${cleanAuth}" novel book`
+    : lang === 'pt'
+      ? `${query} livro`
+      : `${query} book novel`;
   const searchUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     searchTerm
-  )}&format=json&srlimit=4&origin=*`;
+  )}&format=json&srlimit=5&origin=*`;
 
   const searchData = await fetchJsonWithTimeout(searchUrl, 4500);
   const candidates: Array<{ title?: string }> = Array.isArray(searchData?.query?.search)
@@ -423,26 +524,38 @@ async function fetchWikiDirect(lang: 'pt' | 'en', query: string): Promise<{ titl
 
   for (const cand of candidates) {
     const title = cand?.title ? String(cand.title) : '';
-    if (!title || !matchesBookQuery(title, query)) continue;
+    if (!title || !matchesExactTitleNative(title, query)) continue;
     const summaryUrl = `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`;
     const sum = await fetchJsonWithTimeout(summaryUrl, 4500);
     if (!sum || sum.type === 'disambiguation' || typeof sum.extract !== 'string') continue;
     const extract = sum.extract.trim();
     if (extract.length < 60) continue;
     if (!isLikelyBookSummary(extract) && !isLikelyBookSummary(String(sum.description || ''))) continue;
+    if (cleanAuth && !authorMatchesTextNative(`${extract} ${String(sum.description || '')}`, cleanAuth)) continue;
     return { title: String(sum.title || title), extract };
   }
   return null;
 }
 
-async function fetchOpenLibSummaryDirect(query: string): Promise<{ title: string; author?: string; extract: string } | null> {
+async function fetchOpenLibSummaryDirect(query: string, author: string): Promise<{ title: string; author?: string; extract: string } | null> {
+  const cleanAuth = cleanAuthorNative(author);
+  const params = new URLSearchParams({
+    title: query,
+    limit: '6',
+    fields: 'key,title,author_name,first_publish_year',
+  });
+  if (cleanAuth) params.set('author', cleanAuth);
   const searchData = await fetchJsonWithTimeout(
-    `https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&limit=4&fields=key,title,author_name,first_publish_year`,
+    `https://openlibrary.org/search.json?${params.toString()}`,
     4500
   );
   const docs: any[] = Array.isArray(searchData?.docs) ? searchData.docs : [];
   for (const doc of docs) {
-    if (!doc?.key || !doc?.title || !matchesBookQuery(String(doc.title), query)) continue;
+    if (!doc?.key || !doc?.title || !matchesExactTitleNative(String(doc.title), query)) continue;
+    const docAuthors: string[] = Array.isArray(doc.author_name)
+      ? doc.author_name.map((a: unknown) => String(a))
+      : [];
+    if (cleanAuth && !authorMatchesListNative(docAuthors, cleanAuth)) continue;
     const workData = await fetchJsonWithTimeout(`https://openlibrary.org${doc.key}.json`, 4500);
     const rawDesc =
       typeof workData?.description === 'string'
@@ -453,7 +566,7 @@ async function fetchOpenLibSummaryDirect(query: string): Promise<{ title: string
     if (rawDesc && rawDesc.trim().length >= 50) {
       return {
         title: String(doc.title).trim(),
-        author: Array.isArray(doc.author_name) && doc.author_name[0] ? String(doc.author_name[0]) : undefined,
+        author: docAuthors[0] || undefined,
         extract: rawDesc.trim(),
       };
     }
@@ -461,18 +574,20 @@ async function fetchOpenLibSummaryDirect(query: string): Promise<{ title: string
   return null;
 }
 
-export async function fetchBookSummaryDirect(rawQuery: string): Promise<DirectBookSummary> {
+export async function fetchBookSummaryDirect(rawQuery: string, rawAuthor?: string): Promise<DirectBookSummary> {
   const q = rawQuery.trim();
+  const a = cleanAuthorNative(rawAuthor);
   if (q.length < 2) return { summary: null };
   try {
     const [wikiPt, openLib] = await Promise.all([
-      fetchWikiDirect('pt', q),
-      fetchOpenLibSummaryDirect(q),
+      fetchWikiDirect('pt', q, a),
+      fetchOpenLibSummaryDirect(q, a),
     ]);
     if (wikiPt) {
       return {
         summary: cleanSynopsisText(wikiPt.extract, 420),
         title: wikiPt.title,
+        subtitle: a || undefined,
         source: 'Google & Wikipedia',
       };
     }
@@ -487,11 +602,11 @@ export async function fetchBookSummaryDirect(rawQuery: string): Promise<DirectBo
       return {
         summary: cleanSynopsisText(text, 420),
         title: openLib.title,
-        subtitle: openLib.author,
+        subtitle: openLib.author || a || undefined,
         source: 'Open Library',
       };
     }
-    const wikiEn = await fetchWikiDirect('en', q);
+    const wikiEn = await fetchWikiDirect('en', q, a);
     if (wikiEn) {
       let text = cleanSynopsisText(wikiEn.extract, 460);
       try {
@@ -502,6 +617,7 @@ export async function fetchBookSummaryDirect(rawQuery: string): Promise<DirectBo
       return {
         summary: cleanSynopsisText(text, 420),
         title: wikiEn.title,
+        subtitle: a || undefined,
         source: 'Google & Wikipedia',
       };
     }

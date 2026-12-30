@@ -10,11 +10,23 @@ import {
   splitTextIntoChunks,
   saveTtsPosition,
   normalizeToEdgeVoiceUri,
+  getApiUrl,
 } from '../utils/ttsUtils';
 import {
   useAudioPlayerActions,
   useAudioPlayerState,
 } from '../contexts/AudioPlayerContext';
+
+type DictLookupState = {
+  word: string;
+  loading: boolean;
+  found: boolean;
+  lemma?: string;
+  partOfSpeech?: string;
+  definition?: string;
+};
+
+const clientDictCache = new Map<string, Omit<DictLookupState, 'loading'>>();
 
 interface ReaderViewProps {
   book: Book;
@@ -119,6 +131,12 @@ export default function ReaderView({
   const [activeHighlightColor, setActiveHighlightColor] = useState('yellow');
   const [activeAnnotationType, setActiveAnnotationType] = useState<'highlight' | 'underline' | 'strikethrough'>('highlight');
 
+  // Discrete Long-Press Dictionary State (never triggers on single tap)
+  const [dictState, setDictState] = useState<DictLookupState | null>(null);
+  const dictTimerRef = useRef<number | null>(null);
+  const dictAbortRef = useRef<AbortController | null>(null);
+  const dismissedDictWordRef = useRef<string>('');
+
   // Search inside book
   const [showBookSearch, setShowBookSearch] = useState(false);
   const [bookSearchQuery, setBookSearchQuery] = useState('');
@@ -213,6 +231,87 @@ export default function ReaderView({
       setCurrentPage(audioState.currentPage);
     }
   }, [isThisBookActiveAudio, audioState.currentPage]);
+
+  // Discrete dictionary lookup ONLY when user long-presses / selects a single word inside reading text
+  useEffect(() => {
+    const handleSelectionChange = () => {
+      if (dictTimerRef.current) {
+        window.clearTimeout(dictTimerRef.current);
+        dictTimerRef.current = null;
+      }
+
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) {
+        dismissedDictWordRef.current = '';
+        setDictState(null);
+        return;
+      }
+
+      const container = readerContentRef.current;
+      const anchorNode = sel.anchorNode;
+      if (!container || !anchorNode || !container.contains(anchorNode)) {
+        return;
+      }
+
+      const raw = sel.toString().trim();
+      const cleaned = raw.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '');
+      // Only lookup a single word (no spaces, 2-40 letters)
+      if (!cleaned || cleaned.length < 2 || cleaned.length > 40 || /\s/.test(cleaned)) {
+        setDictState(null);
+        return;
+      }
+
+      const key = cleaned.toLowerCase();
+      if (dismissedDictWordRef.current === key) {
+        return;
+      }
+
+      dictTimerRef.current = window.setTimeout(() => {
+        const cached = clientDictCache.get(key);
+        if (cached) {
+          setDictState({ ...cached, loading: false });
+          return;
+        }
+
+        dictAbortRef.current?.abort();
+        const controller = new AbortController();
+        dictAbortRef.current = controller;
+
+        setDictState({ word: cleaned, loading: true, found: false });
+        fetch(getApiUrl(`/api/dictionary/define?word=${encodeURIComponent(cleaned)}`), {
+          signal: controller.signal,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (controller.signal.aborted) return;
+            const resolved: Omit<DictLookupState, 'loading'> =
+              data?.found && data?.definition
+                ? {
+                    word: data.word || cleaned,
+                    found: true,
+                    lemma: data.lemma && data.lemma !== key ? data.lemma : undefined,
+                    partOfSpeech: data.partOfSpeech || undefined,
+                    definition: data.definition,
+                  }
+                : { word: cleaned, found: false };
+            clientDictCache.set(key, resolved);
+            setDictState({ ...resolved, loading: false });
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) {
+              setDictState({ word: cleaned, found: false, loading: false });
+            }
+          });
+      }, 280);
+    };
+
+    document.addEventListener('selectionchange', handleSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', handleSelectionChange);
+      if (dictTimerRef.current) window.clearTimeout(dictTimerRef.current);
+      dictAbortRef.current?.abort();
+    };
+  }, []);
 
   // Synchronize book progress/notes/bookmarks back to parent ONLY when actually changed
   useEffect(() => {
@@ -758,6 +857,58 @@ export default function ReaderView({
           </div>
         </div>
       </header>
+
+      {/* Discrete top dictionary bar — appears ONLY on word selection (long-press), never covers reading area */}
+      {dictState && !showBookSearch && (
+        <div
+          role="status"
+          aria-live="polite"
+          onClick={(e) => e.stopPropagation()}
+          className={`fixed left-3 right-3 z-[45] max-w-2xl mx-auto rounded-2xl px-3.5 py-2 shadow-xl backdrop-blur-xl border transition-all duration-200 flex items-center gap-2.5 select-none ${
+            showHUD
+              ? 'top-[calc(3.85rem+env(safe-area-inset-top))]'
+              : 'top-[max(0.6rem,env(safe-area-inset-top))]'
+          } ${
+            activeReaderTheme.isLight
+              ? 'bg-white/92 border-black/10 text-slate-900'
+              : 'bg-[#12121a]/92 border-white/12 text-white'
+          }`}
+        >
+          <div className="min-w-0 flex-1 leading-snug">
+            {dictState.loading ? (
+              <p className="text-[12px] opacity-65 truncate">
+                Buscando “{dictState.word}”…
+              </p>
+            ) : dictState.found && dictState.definition ? (
+              <p className="text-[12px] line-clamp-2">
+                <span className="font-semibold">{dictState.word}</span>
+                {dictState.lemma && (
+                  <span className="opacity-55 text-[11px]"> ({dictState.lemma})</span>
+                )}
+                {dictState.partOfSpeech && (
+                  <span className="opacity-60 text-[11px] italic"> · {dictState.partOfSpeech.toLowerCase()}</span>
+                )}
+                <span className="opacity-85">: {dictState.definition}</span>
+              </p>
+            ) : (
+              <p className="text-[12px] opacity-70 truncate">
+                <span className="font-semibold">{dictState.word}</span>: sem definição encontrada.
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            aria-label="Fechar dicionário"
+            onClick={() => {
+              dismissedDictWordRef.current = dictState.word.toLowerCase();
+              setDictState(null);
+            }}
+            className="w-7 h-7 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 transition flex-shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Search overlay inside book (Independent Fixed Overlay) */}
       {showBookSearch && (

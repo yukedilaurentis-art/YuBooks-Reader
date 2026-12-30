@@ -38,8 +38,8 @@ jobs:
       - name: Build web app
         run: npm run build
 
-      - name: Install Capacitor Android and native TTS (CI only)
-        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor-community/text-to-speech@6
+      - name: Install Capacitor Android, native plugins and TTS (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/status-bar@6 @capacitor/splash-screen@6 @capacitor-community/text-to-speech@6
 
       - name: Prepare Android project
         run: |
@@ -57,6 +57,67 @@ jobs:
               raise SystemExit(f"Erro: server.url remoto ainda presente: {cfg['server']['url']}")
           print("OK: app 100% empacotado localmente dentro do APK.")
           PY
+
+      - name: Configure Android name, permissions, deep links and icons
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          strings = Path("android/app/src/main/res/values/strings.xml")
+          if strings.exists():
+              s = strings.read_text(encoding="utf-8")
+              s = re.sub(r'<string name="app_name">.*?</string>', '<string name="app_name">YuBooks</string>', s)
+              s = re.sub(r'<string name="title_activity_main">.*?</string>', '<string name="title_activity_main">YuBooks</string>', s)
+              s = re.sub(r'<string name="package_name">.*?</string>', '<string name="package_name">com.yubooks.reader</string>', s)
+              s = re.sub(r'<string name="custom_url_scheme">.*?</string>', '<string name="custom_url_scheme">yubooks</string>', s)
+              strings.write_text(s, encoding="utf-8")
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if manifest.exists():
+              m = manifest.read_text(encoding="utf-8")
+              perms = [
+                  '<uses-permission android:name="android.permission.INTERNET" />',
+                  '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+                  '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+                  '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />',
+              ]
+              for perm in perms:
+                  if perm not in m:
+                      m = m.replace('<application', f'    {perm}\n\n    <application', 1)
+
+              deep_link = """
+              <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="yubooks" android:host="auth" />
+              </intent-filter>
+              <intent-filter>
+                  <action android:name="android.intent.action.VIEW" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.BROWSABLE" />
+                  <data android:scheme="com.yubooks.reader" android:host="auth" />
+              </intent-filter>
+          """
+              if 'android:scheme="yubooks"' not in m:
+                  m = m.replace('</activity>', f'{deep_link}        </activity>', 1)
+
+              manifest.write_text(m, encoding="utf-8")
+              print("OK: AndroidManifest.xml atualizado com permissoes de audio e deep link Google.")
+          PY
+
+          if [ -f "public/icon.png" ] && command -v convert >/dev/null 2>&1; then
+            for dir in mipmap-mdpi:48 mipmap-hdpi:72 mipmap-xhdpi:96 mipmap-xxhdpi:144 mipmap-xxxhdpi:192; do
+              folder="${dir%%:*}"
+              size="${dir##*:}"
+              target="android/app/src/main/res/${folder}"
+              mkdir -p "$target"
+              convert public/icon.png -resize "${size}x${size}" "$target/ic_launcher.png"
+              convert public/icon.png -resize "${size}x${size}" "$target/ic_launcher_round.png"
+            done
+          fi
 
       - name: Update Android version for seamless updates
         run: |

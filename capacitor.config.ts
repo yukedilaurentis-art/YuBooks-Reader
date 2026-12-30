@@ -13,6 +13,9 @@ const config = {
       '*.google.com',
       '*.googleusercontent.com',
       '*.firebaseapp.com',
+      '*.googleapis.com',
+      '*.gstatic.com',
+      't.me',
     ],
   },
   plugins: {

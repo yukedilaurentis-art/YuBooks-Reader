@@ -137,7 +137,7 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
   return (
     <div
       ref={scrollContainerRef}
-      className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar px-4 md:px-8 pt-[calc(0.9rem+env(safe-area-inset-top))] max-w-5xl mx-auto pb-[calc(var(--nav-height,52px)+var(--miniplayer-offset,0px)+32px+env(safe-area-inset-bottom))]"
+      className="w-full flex-1 overflow-y-auto native-scroll no-scrollbar px-4 md:px-8 pt-[calc(0.9rem+env(safe-area-inset-top))] max-w-5xl mx-auto pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+48px+env(safe-area-inset-bottom))]"
     >
       {/* Hidden File Input */}
       <input
@@ -481,11 +481,11 @@ const TranslatedBooks = React.memo(function TranslatedBooks({
       {/* Book Source Selection Modal (Library vs Device Files) */}
       {sourcePickerMode !== 'closed' && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm px-3 pt-[max(1rem,env(safe-area-inset-top))] pb-[calc(var(--nav-height,60px)+var(--miniplayer-offset,0px)+max(1.15rem,env(safe-area-inset-bottom))+16px)] sm:p-4"
           onClick={() => setSourcePickerMode('closed')}
         >
           <div
-            className="w-full max-w-md liquid-glass-premium rounded-3xl border border-black/10 dark:border-white/15 p-5 shadow-2xl"
+            className="w-full max-w-md max-h-[calc(100dvh-var(--nav-height,60px)-var(--miniplayer-offset,0px)-env(safe-area-inset-top)-env(safe-area-inset-bottom)-3rem)] overflow-y-auto native-scroll no-scrollbar liquid-glass-premium rounded-[2rem] sm:rounded-3xl border border-black/10 dark:border-white/15 p-5 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2 mb-4">

@@ -277,6 +277,25 @@
         }
       },
       "required": ["ownerId", "bookId", "chunkIndex", "text", "updatedAt"]
+    },
+    "TelegramSession": {
+      "title": "TelegramSession",
+      "description": "AES-256-GCM encrypted per-user Telegram MTProto StringSession stored strictly under the verified owner.",
+      "type": "object",
+      "properties": {
+        "encryptedSession": {
+          "type": "string",
+          "minLength": 40,
+          "maxLength": 8192,
+          "description": "Base64-encoded iv(12) + authTag(16) + ciphertext produced server-side via AES-256-GCM."
+        },
+        "connectedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via REQUEST_TIME transform on connect."
+        }
+      },
+      "required": ["encryptedSession", "connectedAt"]
     }
   },
   "firestore": {
@@ -295,6 +314,10 @@
     "/users/{userId}/books/{bookId}/chunks/{chunkId}": {
       "schema": { "$ref": "BookChunk" },
       "description": "Owner-only chunked plain-text book content for cross-device library sync."
+    },
+    "/users/{userId}/private/telegram": {
+      "schema": { "$ref": "TelegramSession" },
+      "description": "Verified owner-only AES-256-GCM encrypted Telegram session document."
     }
   }
 }

@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import path from "path";
 import dnsSync from "node:dns";
@@ -6,20 +7,21 @@ import net from "node:net";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
-import dotenv from "dotenv";
 import {
-  getTelegramBookCover,
-  isTelegramConfigured,
-  searchTelegramChannelBooks,
-  streamTelegramBookFile,
-  TelegramConfigError,
-  handleTelegramSendCode,
-  handleTelegramSignIn,
-  handleTelegramSaveSession,
-} from "./server/telegramLibrary";
+  DISCOVER_GENRES,
+  DISCOVER_SOURCES,
+  definePortugueseWord,
+  fetchGenreFeed,
+  fetchPersonalizedRecommendations,
+  resolveDiscoverDetail,
+  searchAllSources,
+  searchSingleSource,
+  sortWithPriority,
+  type DiscoverSourceName,
+} from "./server/discoverBooks";
+import { createTelegramRouter } from "./server-telegram";
 
 dnsSync.setDefaultResultOrder("ipv4first");
-dotenv.config();
 
 const app = express();
 const PORT = 3000;
@@ -69,6 +71,24 @@ const ALLOWED_EBOOK_HOST_SUFFIXES = [
   "openlibrary.org",
   "oceanofpdf.com",
   "standardebooks.org",
+  "wikisource.org",
+  "wikimedia.org",
+  "wmcloud.org",
+  "wiktionary.org",
+  "dominiopublico.gov.br",
+  "bbm.usp.br",
+  "digital.bbm.usp.br",
+  "bn.gov.br",
+  "objdigital.bn.br",
+  "scielo.org",
+  "books.scielo.org",
+  "camara.leg.br",
+  "bd.camara.leg.br",
+  "senado.leg.br",
+  "www2.senado.leg.br",
+  "t.me",
+  "telesco.pe",
+  "telegram-cdn.org",
 ];
 
 function isAllowedEbookHostname(hostname: string): boolean {
@@ -834,75 +854,228 @@ app.get("/api/tts/voices", (_req, res) => {
   res.json({ voices: CURATED_NEURAL_VOICES });
 });
 
-app.get("/api/telegram/status", (_req, res) => {
-  res.json({ configured: isTelegramConfigured() });
+// Per-user encrypted Telegram MTProto routes (Firebase ID token required)
+app.use("/api/telegram", createTelegramRouter());
+
+// ---- Discover (Explorar) Multi-Source Public Book Routes ----
+const coverCache = new Map<string, { expiresAt: number; buffer: Buffer; contentType: string }>();
+
+app.get("/api/discover/sources", (_req, res) => {
+  res.json({
+    sources: DISCOVER_SOURCES,
+    genres: DISCOVER_GENRES.map((g) => ({ slug: g.slug, label: g.label })),
+  });
 });
 
-app.post("/api/telegram/auth/send-code", handleTelegramSendCode);
-app.post("/api/telegram/auth/sign-in", handleTelegramSignIn);
-app.post("/api/telegram/auth/save-session", handleTelegramSaveSession);
+app.get("/api/discover/genre/:slug", async (req, res) => {
+  const slug = String(req.params.slug || "").trim().slice(0, 48);
+  const offset = Math.max(0, Math.min(200, Number.parseInt(String(req.query.offset || "0"), 10) || 0));
+  const limit = Math.max(4, Math.min(24, Number.parseInt(String(req.query.limit || "12"), 10) || 12));
+  const rawMode = String(req.query.mode || "recomendados");
+  const mode: "recomendados" | "mais_lidos" | "novidades" =
+    rawMode === "mais_lidos" || rawMode === "novidades" ? rawMode : "recomendados";
 
-app.get("/api/telegram/buscar", async (req, res) => {
-  const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  try {
+    const data = await fetchGenreFeed(slug, offset, limit, mode);
+    return res.json(data);
+  } catch {
+    return res.json({ books: [], hasMore: false, label: slug });
+  }
+});
+
+app.post("/api/discover/recommended", async (req, res) => {
+  const rawLibrary = Array.isArray(req.body?.library) ? req.body.library : [];
+  const library = rawLibrary.slice(0, 30).map((b: any) => ({
+    title: typeof b?.title === "string" ? b.title.slice(0, 140) : "",
+    author: typeof b?.author === "string" ? b.author.slice(0, 100) : "",
+    collection: typeof b?.collection === "string" ? b.collection.slice(0, 60) : "",
+    synopsis: typeof b?.synopsis === "string" ? b.synopsis.slice(0, 200) : "",
+  }));
+  const offset = Math.max(0, Math.min(120, Number(req.body?.offset) || 0));
+  const limit = Math.max(4, Math.min(24, Number(req.body?.limit) || 14));
+
+  try {
+    const data = await fetchPersonalizedRecommendations(library, offset, limit);
+    return res.json(data);
+  } catch {
+    return res.json({ books: [], hasMore: false, personalized: false });
+  }
+});
+
+app.get("/api/discover/search-source", async (req, res) => {
+  const rawQuery = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
+  const rawSource = typeof req.query.source === "string" ? req.query.source.trim() : "";
+  if (rawQuery.length < 2) {
+    return res.json({ source: rawSource, results: [] });
+  }
+  const matched = DISCOVER_SOURCES.find((s) => s.toLowerCase() === rawSource.toLowerCase()) as
+    | DiscoverSourceName
+    | undefined;
+  if (!matched) {
+    return res.status(400).json({ error: "Fonte inválida.", results: [] });
+  }
+  try {
+    const results = sortWithPriority(await searchSingleSource(matched, rawQuery), rawQuery);
+    return res.json({ source: matched, results });
+  } catch {
+    return res.json({ source: matched, results: [] });
+  }
+});
+
+app.get("/api/discover/search", async (req, res) => {
+  const rawQuery = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
+  const sourceFilter = typeof req.query.source === "string" ? req.query.source.trim() : "Todos";
   if (rawQuery.length < 2) {
     return res.json({ results: [] });
   }
-
   try {
-    const results = await searchTelegramChannelBooks(rawQuery);
+    const results = await searchAllSources(rawQuery, sourceFilter);
     return res.json({ results });
-  } catch (err: any) {
-    if (err instanceof TelegramConfigError) {
-      return res.status(err.statusCode).json({
-        error: err.message,
-        code: err.code,
-        results: [],
-      });
-    }
-    console.error("[/api/telegram/buscar] Error:", err?.message || err);
-    return res.status(502).json({
-      error: "Não foi possível consultar o acervo agora. Tente novamente.",
-      results: [],
-    });
+  } catch {
+    return res.json({ results: [] });
   }
 });
 
-app.get("/api/telegram/capa/:id", async (req, res) => {
-  const idParam = typeof req.params.id === "string" ? req.params.id.trim() : "";
-  if (!/^\d{1,12}$/.test(idParam)) {
-    return res.status(400).json({ error: "Identificador inválido." });
+app.get("/api/discover/detail", async (req, res) => {
+  const source = typeof req.query.source === "string" ? req.query.source.trim().slice(0, 60) : "";
+  const resolveUrl = typeof req.query.resolveUrl === "string" ? req.query.resolveUrl.trim().slice(0, 500) : "";
+  if (!resolveUrl) {
+    return res.json({});
   }
   try {
-    const buffer = await getTelegramBookCover(Number(idParam));
-    if (!buffer) {
-      return res.status(404).end();
+    await assertSafeEbookUrl(resolveUrl);
+    const detail = await resolveDiscoverDetail(source, resolveUrl);
+    return res.json(detail);
+  } catch {
+    return res.json({});
+  }
+});
+
+app.get("/api/discover/download", async (req, res) => {
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  const resolveUrl = typeof req.query.resolveUrl === "string" ? req.query.resolveUrl.trim() : "";
+  const source = typeof req.query.source === "string" ? req.query.source.trim() : "";
+  const prefer = req.query.prefer === "pdf" ? "pdf" : "epub";
+  const requestedFilename = typeof req.query.filename === "string" ? req.query.filename.trim() : "livro";
+
+  try {
+    let targetUrl = rawUrl;
+    if (!targetUrl && resolveUrl) {
+      await assertSafeEbookUrl(resolveUrl);
+      const resolved = await resolveDiscoverDetail(source, resolveUrl);
+      targetUrl =
+        prefer === "epub"
+          ? resolved.epubUrl || resolved.pdfUrl || resolved.downloadUrl || ""
+          : resolved.pdfUrl || resolved.epubUrl || resolved.downloadUrl || "";
     }
-    res.setHeader("Content-Type", "image/jpeg");
-    res.setHeader("Cache-Control", "public, max-age=3600");
-    return res.send(buffer);
+
+    if (!targetUrl) {
+      return res.status(404).json({ error: "Arquivo indisponível." });
+    }
+
+    const { response, finalUrl } = await fetchSafeWithRedirects(targetUrl, 30000);
+    if (!response.ok) {
+      return res.status(502).json({ error: "Não foi possível baixar o livro agora." });
+    }
+
+    const contentType = (response.headers.get("content-type") || "application/octet-stream").toLowerCase();
+    if (contentType.includes("text/html")) {
+      return res.status(422).json({ error: "Arquivo direto indisponível nesta fonte." });
+    }
+
+    const maxBytes = 50 * 1024 * 1024;
+    const contentLengthHeader = Number(response.headers.get("content-length") || "0");
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > maxBytes) {
+      return res.status(413).json({ error: "Arquivo excede o limite de 50 MB." });
+    }
+
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length > maxBytes) {
+      return res.status(413).json({ error: "Arquivo excede o limite de 50 MB." });
+    }
+    if (buf.length < 128) {
+      return res.status(502).json({ error: "Arquivo incompleto." });
+    }
+
+    const ext =
+      inferExtFromUrl(finalUrl) ||
+      (contentType.includes("epub")
+        ? "epub"
+        : contentType.includes("pdf")
+          ? "pdf"
+          : contentType.includes("zip")
+            ? "epub"
+            : prefer);
+    const outType =
+      ext === "pdf"
+        ? "application/pdf"
+        : ext === "epub"
+          ? "application/epub+zip"
+          : contentType;
+    const safeFilename = sanitizeDownloadFilename(requestedFilename, ext);
+
+    res.setHeader("Content-Type", outType);
+    res.setHeader("Content-Length", String(buf.length));
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFilename}"`);
+    return res.send(buf);
+  } catch {
+    return res.status(502).json({ error: "Falha ao baixar o arquivo." });
+  }
+});
+
+app.get("/api/discover/cover", async (req, res) => {
+  const rawUrl = typeof req.query.url === "string" ? req.query.url.trim() : "";
+  if (!rawUrl) return res.status(400).end();
+
+  const cached = coverCache.get(rawUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.setHeader("Content-Type", cached.contentType);
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    return res.send(cached.buffer);
+  }
+
+  try {
+    const { response } = await fetchSafeWithRedirects(rawUrl, 5000, {
+      Accept: "image/avif,image/webp,image/jpeg,image/png,*/*",
+    });
+    if (!response.ok) return res.status(404).end();
+    const contentType = (response.headers.get("content-type") || "image/jpeg").toLowerCase();
+    if (!contentType.startsWith("image/")) return res.status(404).end();
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length < 200 || buf.length > 3 * 1024 * 1024) return res.status(404).end();
+
+    if (coverCache.size >= 300) {
+      const oldest = coverCache.keys().next().value;
+      if (oldest) coverCache.delete(oldest);
+    }
+    coverCache.set(rawUrl, {
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      buffer: buf,
+      contentType,
+    });
+
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    return res.send(buf);
   } catch {
     return res.status(404).end();
   }
 });
 
-app.get("/api/telegram/arquivo/:id", async (req, res) => {
-  const idParam = typeof req.params.id === "string" ? req.params.id.trim() : "";
-  if (!/^\d{1,12}$/.test(idParam)) {
-    return res.status(400).json({ error: "Identificador inválido." });
+// ---- Discrete Free Portuguese Dictionary (Wiktionary PT) ----
+app.get("/api/dictionary/define", async (req, res) => {
+  const rawWord = typeof req.query.word === "string" ? req.query.word.trim().slice(0, 48) : "";
+  if (!rawWord || rawWord.length < 2) {
+    return res.json({ found: false });
   }
   try {
-    await streamTelegramBookFile(Number(idParam), req, res);
-  } catch (err: any) {
-    if (err instanceof TelegramConfigError) {
-      if (!res.headersSent) {
-        return res.status(err.statusCode).json({ error: err.message, code: err.code });
-      }
-      return;
+    const result = await definePortugueseWord(rawWord);
+    if (!result) {
+      return res.json({ found: false, word: rawWord });
     }
-    console.error("[/api/telegram/arquivo] Error:", err?.message || err);
-    if (!res.headersSent) {
-      return res.status(502).json({ error: "Erro ao baixar o arquivo solicitado." });
-    }
+    return res.json({ found: true, ...result });
+  } catch {
+    return res.json({ found: false, word: rawWord });
   }
 });
 
@@ -1604,12 +1777,117 @@ function cleanSynopsisText(raw: string, maxChars = 420): string {
   return `${(lastSpace > 100 ? clipped.slice(0, lastSpace) : clipped).trim()}…`;
 }
 
-function matchesBookQuery(title: string, query: string): boolean {
-  const normT = normalizeText(title);
-  const tokens = normalizeText(query).split(/\s+/).filter((t) => t.length >= 3);
+const TITLE_STOPWORDS = new Set([
+  "o", "a", "os", "as", "de", "do", "da", "dos", "das", "e", "em", "no", "na", "nos", "nas",
+  "um", "uma", "uns", "umas", "por", "para", "com", "sem", "sob", "sobre",
+  "the", "of", "and", "to", "in", "on", "at", "for", "with", "an", "by", "from",
+]);
+
+function cleanAuthorForMatch(raw?: string): string {
+  const cleaned = (raw || "").trim();
+  if (!cleaned) return "";
+  const norm = normalizeText(cleaned);
+  if (
+    !norm ||
+    norm.length < 2 ||
+    /^(desconhecido|autor desconhecido|anonimo|anonymous|unknown|n\/a|sem autor|diversos|varios)$/.test(norm)
+  ) {
+    return "";
+  }
+  return cleaned;
+}
+
+function stripTitleNoise(raw: string): string {
+  return raw
+    .replace(/\s*\([^)]*(?:livro|romance|novel|book|série|serie|trilogia|pt-?br|epub|pdf|vol\.?|volume|edi[çc][ãa]o)[^)]*\)\s*/gi, " ")
+    .replace(/\s*\[[^\]]*\]\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function getSignificantTokens(text: string): string[] {
+  return normalizeText(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !TITLE_STOPWORDS.has(t));
+}
+
+function getCoreTitle(text: string): string {
+  const stripped = stripTitleNoise(text);
+  return stripped.split(/\s*[:—–]\s*/)[0]?.trim() || stripped;
+}
+
+function matchesExactTitle(candidateTitle: string, targetTitle: string): boolean {
+  const normCandFull = normalizeText(stripTitleNoise(candidateTitle)).replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  const normTargetFull = normalizeText(stripTitleNoise(targetTitle)).replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (!normCandFull || !normTargetFull) return false;
+  if (normCandFull === normTargetFull) return true;
+
+  const normCandCore = normalizeText(getCoreTitle(candidateTitle)).replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  const normTargetCore = normalizeText(getCoreTitle(targetTitle)).replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  if (normCandCore && normTargetCore && normCandCore === normTargetCore) return true;
+
+  const candTokens = getSignificantTokens(getCoreTitle(candidateTitle));
+  const targetTokens = getSignificantTokens(getCoreTitle(targetTitle));
+  if (candTokens.length === 0 || targetTokens.length === 0) return false;
+
+  const candSet = new Set(candTokens);
+  const targetHits = targetTokens.filter((t) => candSet.has(t)).length;
+  // Require every significant token of short titles (or >= 85% for longer titles)
+  const requiredHits = targetTokens.length <= 3 ? targetTokens.length : Math.ceil(targetTokens.length * 0.85);
+  if (targetHits < requiredHits) return false;
+
+  // Reject candidates with extra defining words (e.g. "Alice no País das Maravilhas" for "Alice")
+  const extraTokens = candTokens.filter((t) => !targetTokens.includes(t));
+  if (targetTokens.length === 1 && extraTokens.length > 0) return false;
+  if (extraTokens.length > 1) return false;
+  if (extraTokens.length === 1 && candTokens.length > targetTokens.length + 1) return false;
+
+  return true;
+}
+
+function getAuthorTokens(author: string): string[] {
+  return normalizeText(author)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !["de", "do", "da", "dos", "das", "jr", "sr", "filho", "neto", "von", "van"].includes(t));
+}
+
+function authorMatchesText(text: string, author: string): boolean {
+  const clean = cleanAuthorForMatch(author);
+  if (!clean) return true;
+  const tokens = getAuthorTokens(clean);
   if (tokens.length === 0) return true;
-  const hits = tokens.filter((t) => normT.includes(t)).length;
-  return hits >= Math.max(1, Math.ceil(tokens.length * 0.5));
+  const normText = ` ${normalizeText(text).replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim()} `;
+
+  if (tokens.length === 1) {
+    return normText.includes(` ${tokens[0]} `);
+  }
+  const surname = tokens[tokens.length - 1];
+  const firstName = tokens[0];
+  // Require exact surname match; if surname is short/common, also require first name
+  const hasSurname = normText.includes(` ${surname} `);
+  const hasFirst = normText.includes(` ${firstName} `);
+  if (!hasSurname) return false;
+  if (surname.length <= 5) return hasFirst;
+  // Prefer both, or full surname match when surname is distinctive (>= 6 chars)
+  return hasFirst || hasSurname;
+}
+
+function authorMatchesList(candidateAuthors: string[], targetAuthor: string): boolean {
+  const clean = cleanAuthorForMatch(targetAuthor);
+  if (!clean) return true;
+  if (!Array.isArray(candidateAuthors) || candidateAuthors.length === 0) return false;
+  return candidateAuthors.some((cand) => {
+    const candTokens = getAuthorTokens(cand);
+    const targetTokens = getAuthorTokens(clean);
+    if (candTokens.length === 0 || targetTokens.length === 0) return false;
+    const surname = targetTokens[targetTokens.length - 1];
+    const first = targetTokens[0];
+    if (!candTokens.includes(surname)) return false;
+    if (targetTokens.length === 1) return true;
+    return candTokens.includes(first) || candTokens.some((ct) => ct.startsWith(first[0]) && surname.length >= 5 && ct.length === 1);
+  });
 }
 
 function isLikelyBookSummary(text: string): boolean {
@@ -1631,11 +1909,22 @@ interface BookSummaryCacheEntry {
 const bookSummaryCache = new Map<string, BookSummaryCacheEntry>();
 const BOOK_SUMMARY_TTL_MS = 30 * 60 * 1000;
 
-async function fetchWikipediaSummary(lang: "pt" | "en", query: string): Promise<{ title: string; extract: string } | null> {
-  const searchTerm = lang === "pt" ? `${query} livro` : `${query} book novel`;
+async function fetchWikipediaSummary(
+  lang: "pt" | "en",
+  titleQuery: string,
+  author: string
+): Promise<{ title: string; extract: string } | null> {
+  const cleanAuthor = cleanAuthorForMatch(author);
+  const searchTerm = cleanAuthor
+    ? lang === "pt"
+      ? `"${titleQuery}" "${cleanAuthor}" livro`
+      : `"${titleQuery}" "${cleanAuthor}" novel book`
+    : lang === "pt"
+      ? `${titleQuery} livro`
+      : `${titleQuery} book novel`;
   const searchUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     searchTerm
-  )}&format=json&srlimit=4`;
+  )}&format=json&srlimit=5`;
 
   const searchData = await fetchJsonWithTimeout(searchUrl, 3800);
   const candidates: Array<{ title?: string; snippet?: string }> = Array.isArray(searchData?.query?.search)
@@ -1644,13 +1933,22 @@ async function fetchWikipediaSummary(lang: "pt" | "en", query: string): Promise<
 
   for (const cand of candidates) {
     const title = cand?.title ? String(cand.title) : "";
-    if (!title || !matchesBookQuery(title, query)) continue;
+    if (!title || !matchesExactTitle(title, titleQuery)) continue;
     const summaryUrl = `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`;
     const sum = await fetchJsonWithTimeout(summaryUrl, 3800);
     if (!sum || sum.type === "disambiguation" || typeof sum.extract !== "string") continue;
     const extract = sum.extract.trim();
     if (extract.length < 60) continue;
-    if (!isLikelyBookSummary(extract) && !isLikelyBookSummary(String(sum.description || ""))) {
+    const descText = String(sum.description || "");
+    if (!isLikelyBookSummary(extract) && !isLikelyBookSummary(descText)) {
+      continue;
+    }
+    if (/(filme|film|telenovela|miniss[eé]rie|s[eé]rie de tv|romance gr[aá]fico|graphic novel|banda desenhada|quadrinho|pe[çc]a de teatro|[oó]pera|musical|video game|jogo eletr[oô]nico)/i.test(
+      `${title} ${descText} ${extract.slice(0, 120)}`
+    )) {
+      continue;
+    }
+    if (cleanAuthor && !authorMatchesText(`${extract} ${descText}`, cleanAuthor)) {
       continue;
     }
     return {
@@ -1661,14 +1959,32 @@ async function fetchWikipediaSummary(lang: "pt" | "en", query: string): Promise<
   return null;
 }
 
-async function fetchOpenLibrarySummary(query: string): Promise<{ title: string; author?: string; extract: string } | null> {
+async function fetchOpenLibrarySummary(
+  titleQuery: string,
+  author: string
+): Promise<{ title: string; author?: string; extract: string } | null> {
+  const cleanAuthor = cleanAuthorForMatch(author);
+  const searchParams = new URLSearchParams({
+    title: titleQuery,
+    limit: "6",
+    fields: "key,title,author_name,first_publish_year",
+  });
+  if (cleanAuthor) {
+    searchParams.set("author", cleanAuthor);
+  }
   const searchData = await fetchJsonWithTimeout(
-    `https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&limit=4&fields=key,title,author_name,first_publish_year`,
+    `https://openlibrary.org/search.json?${searchParams.toString()}`,
     3800
   );
   const docs: any[] = Array.isArray(searchData?.docs) ? searchData.docs : [];
   for (const doc of docs) {
-    if (!doc?.key || !doc?.title || !matchesBookQuery(String(doc.title), query)) continue;
+    if (!doc?.key || !doc?.title) continue;
+    if (!matchesExactTitle(String(doc.title), titleQuery)) continue;
+    const docAuthors: string[] = Array.isArray(doc.author_name)
+      ? doc.author_name.map((a: unknown) => String(a))
+      : [];
+    if (cleanAuthor && !authorMatchesList(docAuthors, cleanAuthor)) continue;
+
     const workData = await fetchJsonWithTimeout(`https://openlibrary.org${doc.key}.json`, 3500);
     const rawDesc =
       typeof workData?.description === "string"
@@ -1679,7 +1995,7 @@ async function fetchOpenLibrarySummary(query: string): Promise<{ title: string; 
     if (rawDesc && rawDesc.trim().length >= 50) {
       return {
         title: String(doc.title).trim(),
-        author: Array.isArray(doc.author_name) && doc.author_name[0] ? String(doc.author_name[0]) : undefined,
+        author: docAuthors[0] || undefined,
         extract: rawDesc.trim(),
       };
     }
@@ -1689,11 +2005,12 @@ async function fetchOpenLibrarySummary(query: string): Promise<{ title: string; 
 
 app.get("/api/books/summary", async (req, res) => {
   const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  const rawAuthor = cleanAuthorForMatch(typeof req.query.author === "string" ? req.query.author : "");
   if (rawQuery.length < 2) {
     return res.json({ summary: null });
   }
 
-  const cacheKey = normalizeText(rawQuery);
+  const cacheKey = `v2:${normalizeText(rawQuery)}|${normalizeText(rawAuthor)}`;
   const cached = bookSummaryCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return res.json(cached.payload);
@@ -1701,8 +2018,8 @@ app.get("/api/books/summary", async (req, res) => {
 
   try {
     const [wikiPt, openLib] = await Promise.all([
-      fetchWikipediaSummary("pt", rawQuery),
-      fetchOpenLibrarySummary(rawQuery),
+      fetchWikipediaSummary("pt", rawQuery, rawAuthor),
+      fetchOpenLibrarySummary(rawQuery, rawAuthor),
     ]);
 
     let payload: BookSummaryCacheEntry["payload"] = { summary: null };
@@ -1711,12 +2028,12 @@ app.get("/api/books/summary", async (req, res) => {
       payload = {
         summary: cleanSynopsisText(wikiPt.extract, 420),
         title: wikiPt.title,
+        subtitle: rawAuthor || undefined,
         source: "Google & Wikipedia",
       };
     } else if (openLib) {
       let text = cleanSynopsisText(openLib.extract, 460);
       try {
-        // Translate English/foreign synopsis to Portuguese for free
         const isAlreadyPt = /\b(é um|é uma|foi|livro|história|romance|autor|publicado|mundo|vida|após|sobre|quando)\b/i.test(text);
         if (!isAlreadyPt) {
           text = await translateTextFree(text, "pt");
@@ -1727,11 +2044,11 @@ app.get("/api/books/summary", async (req, res) => {
       payload = {
         summary: cleanSynopsisText(text, 420),
         title: openLib.title,
-        subtitle: openLib.author,
+        subtitle: openLib.author || rawAuthor || undefined,
         source: "Open Library",
       };
     } else {
-      const wikiEn = await fetchWikipediaSummary("en", rawQuery);
+      const wikiEn = await fetchWikipediaSummary("en", rawQuery, rawAuthor);
       if (wikiEn) {
         let text = cleanSynopsisText(wikiEn.extract, 460);
         try {
@@ -1742,22 +2059,38 @@ app.get("/api/books/summary", async (req, res) => {
         payload = {
           summary: cleanSynopsisText(text, 420),
           title: wikiEn.title,
+          subtitle: rawAuthor || undefined,
           source: "Google & Wikipedia",
         };
       } else if (apiKey && ai) {
         try {
-          const interaction = await ai.interactions.create({
-            model: "gemini-helium",
-            input: `Escreva uma sinopse curta sem spoilers (2 a 3 frases, máximo 380 caracteres) em português para o livro ou autor pesquisado: "${rawQuery}". Se não for um livro ou autor real conhecido, responda apenas "NENHUM".`,
-            system_instruction: "Retorne apenas o texto da sinopse sem spoilers, sem títulos, sem markdown e sem comentários.",
-            generation_config: { thinking_level: "minimal" },
-            store: false,
-          });
+          const authorClause = rawAuthor
+            ? ` do autor EXATO "${rawAuthor}"`
+            : " (sem autor informado — só responda se houver um único livro inequívoco)";
+          const interaction = await Promise.race([
+            ai.interactions.create({
+              model: "gemini-helium",
+              input: `Verifique se existe o livro com título EXATO "${rawQuery}"${authorClause}.
+Regras obrigatórias:
+1. Confirme título E autor juntos antes de responder.
+2. NUNCA use a sinopse de outro livro com nome parecido ou de outro autor (exemplo: "Alice" de Joseph Delaney NÃO é "Alice no País das Maravilhas" de Lewis Carroll).
+3. Se você não tiver certeza absoluta da sinopse desse livro exato com esse autor exato, responda APENAS: NENHUM.
+4. Caso tenha certeza absoluta, escreva uma sinopse curta sem spoilers (2 a 3 frases, máximo 380 caracteres) em português.`,
+              system_instruction:
+                "Retorne apenas o texto da sinopse sem spoilers ou exatamente a palavra NENHUM. Nunca invente nem misture livros de autores diferentes.",
+              generation_config: { thinking_level: "minimal" },
+              store: false,
+            }),
+            new Promise<never>((_resolve, reject) =>
+              setTimeout(() => reject(new Error("Synopsis fallback timeout")), 5000)
+            ),
+          ]);
           const out = interaction.output_text?.trim() || "";
-          if (out && out.toUpperCase() !== "NENHUM" && out.length >= 25) {
+          if (out && out.toUpperCase() !== "NENHUM" && !/^nenhum\b/i.test(out) && out.length >= 25) {
             payload = {
               summary: cleanSynopsisText(out, 420),
               title: rawQuery,
+              subtitle: rawAuthor || undefined,
               source: "Google Gemini",
             };
           }
@@ -1767,7 +2100,7 @@ app.get("/api/books/summary", async (req, res) => {
       }
     }
 
-    if (bookSummaryCache.size >= 120) {
+    if (bookSummaryCache.size >= 160) {
       const oldest = bookSummaryCache.keys().next().value;
       if (oldest) bookSummaryCache.delete(oldest);
     }
@@ -2006,7 +2339,7 @@ ${bookContext.textSelection ? `Texto selecionado pelo leitor para análise diret
 async function start() {
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: "spa",
     });
     app.use(vite.middlewares);

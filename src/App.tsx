@@ -31,7 +31,7 @@ import { translateTextDirect } from './utils/nativeApiFallback';
 import { clearAllAudioCache } from './utils/audioCacheDb';
 
 const DEFAULT_SETTINGS: AppSettings = {
-  theme: 'dark',
+  theme: 'oled',
   accentColor: '#3b82f6', // Liquid Blue default
   glassIntensity: 45,
   animationsEnabled: true,
@@ -1196,11 +1196,13 @@ function AppContent({ settings, setSettings }: AppContentProps) {
       prev.map((b) => (b.id === translated.id ? { ...b, addedToLibrary: true } : b))
     );
     if (!libBook.synopsis) {
-      void fetchBookSynopsis(libBook.title).then((syn) => {
+      void fetchBookSynopsis(libBook.title, libBook.author).then((syn) => {
         if (!syn) return;
         setBooks((prev) =>
           prev.map((b) =>
-            b.id === libBook.id && b.title === libBook.title ? { ...b, synopsis: syn } : b
+            b.id === libBook.id && b.title === libBook.title && b.author === libBook.author
+              ? { ...b, synopsis: syn }
+              : b
           )
         );
       });
@@ -1221,30 +1223,35 @@ function AppContent({ settings, setSettings }: AppContentProps) {
     const existingBook = booksRef.current.find((b) => b.id === bookId);
     const titleChanged =
       existingBook && existingBook.title.trim().toLowerCase() !== newTitle.trim().toLowerCase();
+    const authorChanged =
+      existingBook && (existingBook.author || '').trim().toLowerCase() !== newAuthor.trim().toLowerCase();
+    const metaChanged = Boolean(titleChanged || authorChanged);
 
     setBooks((prev) =>
       prev.map((b) =>
         b.id === bookId
-          ? { ...b, title: newTitle, author: newAuthor, ...(titleChanged ? { synopsis: undefined } : {}) }
+          ? { ...b, title: newTitle, author: newAuthor, ...(metaChanged ? { synopsis: undefined } : {}) }
           : b
       )
     );
     setActiveBook((prev) =>
       prev && prev.id === bookId
-        ? { ...prev, title: newTitle, author: newAuthor, ...(titleChanged ? { synopsis: undefined } : {}) }
+        ? { ...prev, title: newTitle, author: newAuthor, ...(metaChanged ? { synopsis: undefined } : {}) }
         : prev
     );
     audioActions.syncBookMeta(bookId, newTitle, newAuthor);
 
-    if (titleChanged) {
-      void fetchBookSynopsis(newTitle).then((syn) => {
+    if (metaChanged) {
+      void fetchBookSynopsis(newTitle, newAuthor).then((syn) => {
         setBooks((prev) =>
           prev.map((b) =>
-            b.id === bookId && b.title === newTitle ? { ...b, synopsis: syn || undefined } : b
+            b.id === bookId && b.title === newTitle && (b.author || '').trim() === newAuthor.trim()
+              ? { ...b, synopsis: syn || undefined }
+              : b
           )
         );
         setActiveBook((prev) =>
-          prev && prev.id === bookId && prev.title === newTitle
+          prev && prev.id === bookId && prev.title === newTitle && (prev.author || '').trim() === newAuthor.trim()
             ? { ...prev, synopsis: syn || undefined }
             : prev
         );
@@ -1303,11 +1310,13 @@ function AppContent({ settings, setSettings }: AppContentProps) {
       return [cleanBook, ...prev];
     });
     if (!cleanBook.synopsis) {
-      void fetchBookSynopsis(cleanBook.title).then((syn) => {
+      void fetchBookSynopsis(cleanBook.title, cleanBook.author).then((syn) => {
         if (!syn) return;
         setBooks((prev) =>
           prev.map((b) =>
-            b.id === cleanBook.id && b.title === cleanBook.title ? { ...b, synopsis: syn } : b
+            b.id === cleanBook.id && b.title === cleanBook.title && b.author === cleanBook.author
+              ? { ...b, synopsis: syn }
+              : b
           )
         );
       });

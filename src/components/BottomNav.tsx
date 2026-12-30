@@ -11,7 +11,7 @@ export interface NavItem<T extends string = string> {
 
 export const NAV_ITEMS: NavItem<AppTab>[] = [
   { id: 'library', label: 'Biblioteca', icon: Home },
-  { id: 'search', label: 'Pesquisar', icon: Search },
+  { id: 'search', label: 'Explorar', icon: Search },
   { id: 'translated', label: 'Traduzir', icon: Languages },
   { id: 'settings', label: 'Configurações', icon: Settings },
 ];

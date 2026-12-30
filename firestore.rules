@@ -134,6 +134,13 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidTelegramSession(data) {
+      return data.keys().hasAll(['encryptedSession', 'connectedAt'])
+        && data.keys().hasOnly(['encryptedSession', 'connectedAt'])
+        && isValidString(data.encryptedSession, 40, 8192)
+        && data.connectedAt is timestamp;
+    }
+
     // --- Owner-Isolated User Subtrees ---
     match /users/{userId}/private/profile {
       allow get: if isOwner(userId);
@@ -188,6 +195,23 @@ service cloud.firestore {
         ]);
 
       allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/private/{docId} {
+      allow list: if false;
+      allow get: if isOwner(userId) && docId == 'telegram';
+      allow delete: if isOwner(userId) && docId == 'telegram';
+
+      allow create: if isOwner(userId)
+        && docId == 'telegram'
+        && isValidTelegramSession(incoming())
+        && incoming().connectedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && docId == 'telegram'
+        && isValidTelegramSession(incoming())
+        && incoming().connectedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encryptedSession', 'connectedAt']);
     }
 
     match /users/{userId}/books/{bookId} {
