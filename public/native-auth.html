@@ -149,10 +149,11 @@
     const openAppContainer = document.getElementById('open-app-container');
     const btnOpenApp = document.getElementById('btn-open-app');
 
-    async function handleSuccessfulLogin(user) {
+    async function handleSuccessfulLogin(user, credential) {
       statusEl.innerHTML = '<span class="spinner"></span> Sincronizando com o YuBooks...';
       try {
-        const idToken = await user.getIdToken(true);
+        const idToken = credential && credential.idToken;
+        if (!idToken) throw new Error('Credencial Google não recebida.');
 
         if (sessionId) {
           try {
@@ -171,10 +172,9 @@
           }
         }
 
-        const deepLink = 'yubooks://auth?session=' + encodeURIComponent(sessionId) +
-          '&idToken=' + encodeURIComponent(idToken) +
-          '&name=' + encodeURIComponent(user.displayName || '') +
-          '&email=' + encodeURIComponent(user.email || '');
+        // O token nunca vai no deep link: o app busca uma única vez
+        // pelo polling da sessão aleatória.
+        const deepLink = 'yubooks://auth?session=' + encodeURIComponent(sessionId);
 
         btnOpenApp.href = deepLink;
         openAppContainer.style.display = 'block';
@@ -204,7 +204,7 @@
         try {
           const result = await auth.signInWithPopup(provider);
           if (result && result.user) {
-            await handleSuccessfulLogin(result.user);
+            await handleSuccessfulLogin(result.user, result.credential);
           }
         } catch (popupErr) {
           const code = popupErr ? popupErr.code : '';
@@ -227,7 +227,7 @@
     // Check redirect result on load in case redirect flow was used
     auth.getRedirectResult().then((result) => {
       if (result && result.user) {
-        handleSuccessfulLogin(result.user);
+        handleSuccessfulLogin(result.user, result.credential);
       }
     }).catch((err) => {
       console.warn('Erro getRedirectResult:', err);
