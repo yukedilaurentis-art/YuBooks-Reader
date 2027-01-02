@@ -20,6 +20,8 @@ import {
   type DiscoverSourceName,
 } from "./server/discoverBooks";
 import { createTelegramRouter } from "./server-telegram";
+import { mapWithConcurrency } from "./src/utils/mapWithConcurrency";
+import crypto from "node:crypto";
 
 dnsSync.setDefaultResultOrder("ipv4first");
 
@@ -821,11 +823,17 @@ if (apiKey) {
 // In-memory session store for native Capacitor Google Auth token exchange (5 min TTL)
 const authSessionMap = new Map<string, { idToken: string; name?: string; email?: string; expiresAt: number }>();
 
+const NATIVE_AUTH_SESSION_RE = /^[a-f0-9]{64}$/;
+
 app.post("/api/auth/complete", (req, res) => {
   const session = typeof req.body?.session === "string" ? req.body.session.trim() : "";
   const idToken = typeof req.body?.idToken === "string" ? req.body.idToken.trim() : "";
-  if (!session || !idToken) {
+  if (!NATIVE_AUTH_SESSION_RE.test(session) || !idToken || idToken.length > 8192) {
     return res.status(400).json({ error: "Parâmetros inválidos para autenticação." });
+  }
+  const existing = authSessionMap.get(session);
+  if (existing && existing.expiresAt > Date.now()) {
+    return res.status(409).json({ error: "Sessão de autenticação já concluída." });
   }
   authSessionMap.set(session, {
     idToken,
@@ -838,7 +846,7 @@ app.post("/api/auth/complete", (req, res) => {
 
 app.get("/api/auth/poll", (req, res) => {
   const session = typeof req.query?.session === "string" ? req.query.session.trim() : "";
-  if (!session) {
+  if (!NATIVE_AUTH_SESSION_RE.test(session)) {
     return res.status(400).json({ error: "Sessão não informada." });
   }
   const entry = authSessionMap.get(session);
@@ -1638,7 +1646,28 @@ function splitTextIntoTranslateChunks(text: string, maxLen = 3600): string[] {
 }
 
 const translateCache = new Map<string, string>();
+const translateInFlight = new Map<string, Promise<string>>();
 const MAX_TRANSLATE_CACHE = 400;
+const MAX_TRANSLATE_UPSTREAM_CONCURRENCY = 8;
+let translateUpstreamActive = 0;
+const translateUpstreamWaiters: Array<() => void> = [];
+
+async function withTranslateUpstreamSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (translateUpstreamActive >= MAX_TRANSLATE_UPSTREAM_CONCURRENCY) {
+    // A vaga é transferida direto para quem esperava, sem abrir janela
+    // para outra chamada furar o limite.
+    await new Promise<void>((resolve) => translateUpstreamWaiters.push(resolve));
+  } else {
+    translateUpstreamActive += 1;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = translateUpstreamWaiters.shift();
+    if (next) next();
+    else translateUpstreamActive -= 1;
+  }
+}
 
 function setTranslateCache(key: string, val: string) {
   if (translateCache.has(key)) {
@@ -1709,16 +1738,16 @@ async function callGoogleTranslateClients5(chunk: string, tl: string): Promise<s
   }
 }
 
-async function translateChunkFree(chunk: string, tl: string): Promise<string> {
+async function translateChunkFreeUncached(chunk: string, tl: string): Promise<string> {
   if (!chunk.trim()) return chunk;
-  const cacheKey = `${tl}|${chunk}`;
+  const cacheKey = crypto.createHash("sha256").update(tl).update("\0").update(chunk).digest("hex");
   const cached = translateCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const translated = await callGoogleTranslateGtx(chunk, tl);
+      const translated = await withTranslateUpstreamSlot(() => callGoogleTranslateGtx(chunk, tl));
       if (translated) {
         setTranslateCache(cacheKey, translated);
         return translated;
@@ -1727,7 +1756,7 @@ async function translateChunkFree(chunk: string, tl: string): Promise<string> {
       lastErr = err;
     }
     try {
-      const translated = await callGoogleTranslateClients5(chunk, tl);
+      const translated = await withTranslateUpstreamSlot(() => callGoogleTranslateClients5(chunk, tl));
       if (translated) {
         setTranslateCache(cacheKey, translated);
         return translated;
@@ -1742,13 +1771,23 @@ async function translateChunkFree(chunk: string, tl: string): Promise<string> {
   throw lastErr instanceof Error ? lastErr : new Error("Falha ao traduzir texto.");
 }
 
+async function translateChunkFree(chunk: string, tl: string): Promise<string> {
+  const key = crypto.createHash("sha256").update(tl).update("\0").update(chunk).digest("hex");
+  const inFlight = translateInFlight.get(key);
+  if (inFlight) return inFlight;
+  const promise = translateChunkFreeUncached(chunk, tl).finally(() => {
+    translateInFlight.delete(key);
+  });
+  translateInFlight.set(key, promise);
+  return promise;
+}
+
 async function translateTextFree(text: string, tl: string): Promise<string> {
   if (!text || !text.trim()) return text;
   const chunks = splitTextIntoTranslateChunks(text, 3600);
-  const out: string[] = [];
-  for (const chunk of chunks) {
-    out.push(await translateChunkFree(chunk, tl));
-  }
+  const out = await mapWithConcurrency(chunks, 3, (chunk) =>
+    translateChunkFree(chunk, tl)
+  );
   return out.join("");
 }
 
@@ -2132,8 +2171,8 @@ app.post("/api/translate", async (req, res) => {
 
     const isBatch = Array.isArray(req.body?.pages);
     const pagesInput: string[] = isBatch
-      ? req.body.pages.slice(0, 8).map((p: any) => (typeof p === "string" ? p.slice(0, 12000) : ""))
-      : [typeof req.body?.text === "string" ? req.body.text.slice(0, 18000) : ""];
+      ? req.body.pages.slice(0, 8).map((p: any) => (typeof p === "string" ? p.slice(0, 60000) : ""))
+      : [typeof req.body?.text === "string" ? req.body.text.slice(0, 60000) : ""];
 
     if (pagesInput.every((p) => !p.trim())) {
       return res.json(

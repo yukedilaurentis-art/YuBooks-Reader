@@ -561,17 +561,18 @@ export function createTelegramRouter(): express.Router {
     const idToken = req.fbIdToken!;
     const secretCheck = readTelegramSecrets();
     try {
-      const doc = await readTelegramDoc(uid, idToken);
+      const doc = await readTelegramDoc(uid, idToken).catch(() => null);
       res.json({
         configured: secretCheck.ok,
         connected: Boolean(doc),
         connectedAt: doc?.connectedAt || null,
       });
     } catch {
-      res.json({
+      res.status(502).json({
         configured: secretCheck.ok,
         connected: false,
         connectedAt: null,
+        error: "Não foi possível verificar sua conexão do Telegram.",
       });
     }
   });
@@ -702,7 +703,7 @@ export function createTelegramRouter(): express.Router {
 
     const secretCheck = readTelegramSecrets();
     try {
-      const doc = await readTelegramDoc(uid, idToken);
+      const doc = await readTelegramDoc(uid, idToken).catch(() => null);
       if (doc && secretCheck.ok) {
         try {
           const sessionString = decryptSession(doc.encryptedSession, secretCheck.secrets.encryptionKey);
