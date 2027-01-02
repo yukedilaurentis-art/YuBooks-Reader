@@ -2193,7 +2193,7 @@ app.post("/api/feedback", async (req, res) => {
     const firstToken = rawName.split(/\s+/)[0] || "";
     const cleanFirstName = firstToken.replace(/[^\p{L}\p{N}'-]/gu, "").slice(0, 40) || "Leitor";
 
-    const recipient = (process.env.FEEDBACK_EMAIL || "melainevictor10@gmail.com").trim();
+    const recipient = (process.env.FEEDBACK_EMAIL || "contato@yuapps.dpdns.org").trim();
     if (!recipient || !recipient.includes("@")) {
       return res.status(500).json({ error: "Destino de feedback não configurado." });
     }
@@ -2209,7 +2209,7 @@ app.post("/api/feedback", async (req, res) => {
     let upstreamRes: Response;
     let rawResp = "";
     try {
-      upstreamRes = await fetch(`https://formsubmit.co/ajax/${encodeURIComponent(recipient)}`, {
+      upstreamRes = await fetch(`https://formsubmit.co/ajax/${recipient}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2239,7 +2239,7 @@ app.post("/api/feedback", async (req, res) => {
       parsed = null;
     }
 
-    if (!upstreamRes.ok) {
+    if (!upstreamRes.ok || parsed?.success === false || parsed?.success === 'false') {
       const msg = typeof parsed?.message === "string" ? parsed.message : "Não foi possível enviar o feedback agora.";
       return res.status(502).json({ error: msg });
     }
